@@ -5,7 +5,7 @@
 [![Platform: Windows Native](https://img.shields.io/badge/Platform-Windows%20Native-0078D6.svg)](#)
 [![GPU: CUDA | Intel Arc | Vulkan/GL](https://img.shields.io/badge/GPU-CUDA%20%7C%20Intel%20Arc%20%7C%20DirectML%20%7C%20OpenGL-orange.svg)](#硬件自动适配机制)
 
-**UnJello** 是一款面向摄影师与影视后期工作流的开源果冻效应（Rolling Shutter）矫正引擎与原生桌面工具，采用经典系统级工具界面风格（类似 Windows 设备管理器 / CPU-Z / HWiNFO），零冗杂动效，专注**高精度几何矫正**与**原数据无损保真**。
+**UnJello** 是一款面向摄影师与影视后期工作流的开源果冻效应（Rolling Shutter）矫正引擎与原生桌面工具，专注**高精度几何矫正**与**原数据无损保真**。
 
 ---
 
