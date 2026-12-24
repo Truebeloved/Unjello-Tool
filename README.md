@@ -1,4 +1,4 @@
-# UnJello — 开源无损果冻效应（Rolling Shutter）修复工具
+# UnJello — 果冻效应（Rolling Shutter）修复工具
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-green.svg)](https://www.python.org/)
