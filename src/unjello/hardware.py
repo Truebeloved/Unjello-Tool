@@ -59,6 +59,10 @@ class HardwareProfile:
     gl_vendor: str = ""
     gl_renderer: str = ""
     gl_version: str = ""
+    gl_is_software: bool = False
+    opencl_available: bool = False
+    opencl_device: str = ""
+    opencl_mem_mb: int = 0
     cuda_driver_available: bool = False
     cuda_device_count: int = 0
     cuda_device_name: str = ""
@@ -95,7 +99,13 @@ class HardwareProfile:
             (
                 "OpenGL GPU Shader (ModernGL)",
                 f"可用 ({self.gl_renderer} | GL {self.gl_version})"
-                if self.gl_available
+                if (self.gl_available and not self.gl_is_software)
+                else (f"已跳过软件渲染器 ({self.gl_renderer})" if self.gl_is_software else "不可用"),
+            ),
+            (
+                "OpenCL GPU 通用算子 (cv2.UMat)",
+                f"可用 ({self.opencl_device}, {self.opencl_mem_mb / 1024:.1f} GB 共享/显存)"
+                if self.opencl_available
                 else "不可用",
             ),
             (
@@ -247,22 +257,40 @@ def _probe_cuda() -> tuple[bool, int, str, bool]:
         return False, 0, "", cupy_ok
 
 
-def _probe_moderngl() -> tuple[bool, str, str, str]:
-    """Probe cross-vendor GPU OpenGL context via ModernGL (NVIDIA / Intel Arc / AMD)."""
+def _probe_moderngl() -> tuple[bool, str, str, str, bool]:
+    """Probe cross-vendor GPU OpenGL context via ModernGL (rejects fake software GL renderers)."""
     try:
         import moderngl
+        from .resampler.gpu_gl import is_software_gl_renderer
 
         ctx = moderngl.create_standalone_context()
         info = dict(ctx.info)
         ctx.release()
-        return (
-            True,
-            str(info.get("GL_VENDOR", "")),
-            str(info.get("GL_RENDERER", "")),
-            str(info.get("GL_VERSION", "")),
-        )
+        vendor = str(info.get("GL_VENDOR", ""))
+        renderer = str(info.get("GL_RENDERER", ""))
+        version = str(info.get("GL_VERSION", ""))
+        is_sw = is_software_gl_renderer(renderer)
+        return (not is_sw), vendor, renderer, version, is_sw
     except Exception:
-        return False, "", "", ""
+        return False, "", "", "", False
+
+
+def _probe_opencl() -> tuple[bool, str, int]:
+    """Probe cross-vendor OpenCL GPU availability via OpenCV Transparent API."""
+    try:
+        import cv2
+
+        if not cv2.ocl.haveOpenCL():
+            return False, "", 0
+        cv2.ocl.setUseOpenCL(True)
+        if not cv2.ocl.useOpenCL():
+            return False, "", 0
+        dev = cv2.ocl.Device.getDefault()
+        name = dev.name().strip() or "OpenCL GPU"
+        mem_mb = int(dev.globalMemSize() // (1024 * 1024))
+        return True, name, mem_mb
+    except Exception:
+        return False, "", 0
 
 
 def _probe_onnx() -> tuple[bool, List[str]]:
@@ -348,7 +376,8 @@ def probe_hardware() -> HardwareProfile:
     prof.cuda_driver_available, prof.cuda_device_count, prof.cuda_device_name, prof.cupy_available = (
         _probe_cuda()
     )
-    prof.gl_available, prof.gl_vendor, prof.gl_renderer, prof.gl_version = _probe_moderngl()
+    prof.gl_available, prof.gl_vendor, prof.gl_renderer, prof.gl_version, prof.gl_is_software = _probe_moderngl()
+    prof.opencl_available, prof.opencl_device, prof.opencl_mem_mb = _probe_opencl()
     prof.onnx_available, prof.onnx_providers = _probe_onnx()
     prof.ffmpeg_path = find_ffmpeg_executable()
     prof.ffmpeg_hwaccels, prof.ffmpeg_encoders = _probe_ffmpeg_caps(prof.ffmpeg_path)
@@ -379,13 +408,15 @@ def probe_hardware() -> HardwareProfile:
     elif prof.gl_renderer:
         prof.primary_gpu_name = f"{prof.gl_renderer} ({prof.gl_vendor})"
 
-    # 1. Resampler auto-routing: CUDA (if CuPy ready) > ModernGL GPU Shader > CPU Float32
+    # 1. Resampler auto-routing: CUDA RawKernel > ModernGL Zero-Copy Shader > OpenCL GPU > CPU SIMD
     if prof.cuda_driver_available and prof.cupy_available:
-        prof.selected_resampler = f"NVIDIA CUDA ({prof.cuda_device_name})"
+        prof.selected_resampler = f"NVIDIA CUDA RawKernel ({prof.cuda_device_name})"
     elif prof.gl_available:
         prof.selected_resampler = f"GPU OpenGL Shader ({prof.gl_renderer})"
+    elif prof.opencl_available:
+        prof.selected_resampler = f"GPU OpenCL ({prof.opencl_device})"
     else:
-        prof.selected_resampler = "CPU Float32 (Lanczos/Cubic)"
+        prof.selected_resampler = "CPU Float32 (SIMD Lanczos4)"
 
     # 2. AI inference auto-routing
     if prof.onnx_available:

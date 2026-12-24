@@ -1,19 +1,20 @@
 """Lossless-metadata Photo Rolling Shutter Repair Pipeline.
 
-Preserves original format & EXIF/ICC/XMP metadata for JPG/PNG/TIFF/DNG.
-For proprietary encrypted RAW (.ARW/.CR3/.NEF/.RAF), decodes to camera-native 16-bit
-linear space via LibRaw/rawpy, applies pure geometric GPU resampling, and outputs
-industry-standard 16-bit Linear DNG with full metadata inheritance.
+Upgrades:
+  - Full 3-frame central Burst support (automatically picks BOTH prev & next burst frames when available!)
+  - EXIF Orientation-safe handling (auto-transposes for geometric alignment and normalizes Orientation=1)
+  - Preserves original format & EXIF/ICC/XMP metadata for JPG/PNG/TIFF/DNG
+  - Proprietary RAW (.ARW/.CR3/.NEF/.RAF) -> spec-compliant 16-bit Linear DNG with full metadata
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from ..camera_db import CameraDatabase
 from ..metadata import (
@@ -24,7 +25,7 @@ from ..metadata import (
 )
 from ..resampler.engine import ResamplerEngine
 from ..solver.photo_solver import GuideLine, PhotoRollingShutterSolver
-from ..solver.warp_field import CropBox, WarpField
+from ..solver.warp_field import CropBox
 from .dng_writer import write_linear_dng
 
 ProgressCallback = Callable[[float, str], None]
@@ -35,10 +36,13 @@ class PhotoRepairOptions:
     auto_crop: bool = True
     keep_aspect: bool = False
     readout_ms_override: Optional[float] = None
-    backend: str = "auto"  # 'auto' | 'cuda' | 'gpu_gl' | 'cpu'
+    backend: str = "auto"  # 'auto' | 'cuda' | 'gpu_gl' | 'opencl' | 'cpu'
+    kernel: str = "antiring"  # 'antiring' | 'catmull_rom' | 'fast_cubic'
     guide_lines: Optional[List[GuideLine]] = None
     burst_neighbor_path: Optional[Path] = None
     burst_delta_t_sec: float = 0.1
+    burst_second_neighbor_path: Optional[Path] = None
+    burst_second_delta_t_sec: Optional[float] = None
     burst_mode: str = "global_plus_local"
     onnx_model_path: Optional[Path] = None
     jpeg_quality: int = 97
@@ -60,10 +64,16 @@ class PhotoRepairResult:
 def load_photo_native(path: Path) -> Tuple[np.ndarray, dict]:
     """Load photo preserving native bit depth & color domain (16-bit linear for RAW, native for JPG/PNG/TIFF)."""
     ext = path.suffix.lower()
-    extra: dict = {"is_linear_raw": False, "exif_bytes": None, "icc_profile": None, "color_matrix": None, "neutral": None}
+    extra: dict = {
+        "is_linear_raw": False,
+        "exif_bytes": None,
+        "icc_profile": None,
+        "color_matrix": None,
+        "neutral": None,
+        "orientation_applied": False,
+    }
 
     if ext in {".arw", ".cr2", ".cr3", ".nef", ".nrw", ".raf", ".rw2", ".orf", ".pef", ".srw", ".iiq", ".dng"}:
-        # Try rawpy first for true 16-bit camera-native linear RAW decoding
         try:
             import rawpy  # type: ignore
 
@@ -81,7 +91,11 @@ def load_photo_native(path: Path) -> Tuple[np.ndarray, dict]:
                 try:
                     wb = raw.camera_whitebalance
                     if wb is not None and len(wb) >= 3 and wb[1] > 0:
-                        extra["neutral"] = [float(wb[1] / max(1e-6, wb[0])), 1.0, float(wb[1] / max(1e-6, wb[2]))]
+                        extra["neutral"] = [
+                            float(wb[1] / max(1e-6, wb[0])),
+                            1.0,
+                            float(wb[1] / max(1e-6, wb[2])),
+                        ]
                 except Exception:
                     pass
                 return np.ascontiguousarray(rgb16, dtype=np.uint16), extra
@@ -91,11 +105,21 @@ def load_photo_native(path: Path) -> Tuple[np.ndarray, dict]:
                     f"读取厂商私有 RAW ({ext}) 需要安装 rawpy (LibRaw)：请运行 `pip install rawpy`。"
                 )
 
-    # Standard photo (JPG / PNG / TIFF / uncompressed DNG readable via Pillow)
     with Image.open(path) as img:
-        extra["exif_bytes"] = img.info.get("exif")
+        exif_obj = img.getexif()
+        orig_orient = exif_obj.get(274, 1) if exif_obj else 1
         extra["icc_profile"] = img.info.get("icc_profile")
         extra["pil_format"] = img.format
+
+        # Apply EXIF orientation cleanly so upright vertical structures align with Y-axis
+        if orig_orient in (2, 3, 4, 5, 6, 7, 8):
+            img = ImageOps.exif_transpose(img)
+            if exif_obj:
+                exif_obj[274] = 1
+                extra["exif_bytes"] = exif_obj.tobytes()
+            extra["orientation_applied"] = True
+        else:
+            extra["exif_bytes"] = img.info.get("exif")
 
         if img.mode in ("I;16", "I;16L", "I;16B"):
             arr = np.array(img, dtype=np.uint16)
@@ -132,11 +156,9 @@ def _save_photo_lossless_meta(
             color_matrix_1=extra.get("color_matrix"),
             as_shot_neutral=extra.get("neutral"),
         )
-        # Copy full vendor EXIF/XMP if exiftool is present
         copy_metadata_exiftool(src_path, dst_path)
         return True
 
-    # Standard format: keep original format & embed EXIF + ICC profile
     pil_img = Image.fromarray(image)
     save_kwargs = {}
     if extra.get("exif_bytes"):
@@ -158,7 +180,6 @@ def _save_photo_lossless_meta(
     else:
         pil_img.save(dst_path, **save_kwargs)
 
-    # Enhance with full ExifTool tag copy when available (MakerNotes, XMP, IPTC)
     copied = copy_metadata_exiftool(src_path, dst_path)
     return bool(copied or extra.get("exif_bytes") is not None)
 
@@ -181,17 +202,18 @@ def repair_photo(
     meta = probe_photo(input_path, db=db)
     readout_ms = opts.readout_ms_override if opts.readout_ms_override is not None else meta.readout_ms
 
-    # Determine output path preserving extension (except proprietary RAW -> .dng)
     if output_path is None:
         out_ext = meta.output_extension or input_path.suffix
         output_path = input_path.with_name(f"{input_path.stem}_unjello{out_ext}")
     else:
         output_path = Path(output_path)
 
-    # Auto-detect sibling burst photo if not explicitly provided and no manual guide lines
+    # Auto-detect sibling burst neighbors (up to BOTH prev and next for 2nd-order central accuracy!)
     neighbor_path = opts.burst_neighbor_path
     delta_t = opts.burst_delta_t_sec
     neighbor_is_after = True
+    second_neighbor_path = opts.burst_second_neighbor_path
+    second_delta_t = opts.burst_second_delta_t_sec
 
     if neighbor_path is None and not opts.guide_lines:
         siblings = [
@@ -204,32 +226,37 @@ def repair_photo(
             detect_burst_groups(metas)
             cur_meta = next((m for m in metas if m.path.resolve() == input_path.resolve()), None)
             if cur_meta and cur_meta.burst_neighbors:
-                # Pick temporally closest neighbor
                 meta_by_path = {m.path: m for m in metas}
-                best_nb = None
-                best_dt = 1e9
+                best_after: Optional[Tuple[float, Path]] = None
+                best_before: Optional[Tuple[float, Path]] = None
                 for nb_p in cur_meta.burst_neighbors:
                     nb_m = meta_by_path.get(nb_p)
                     if cur_meta.timestamp_sec is not None and nb_m and nb_m.timestamp_sec is not None:
                         dt_val = nb_m.timestamp_sec - cur_meta.timestamp_sec
-                        if 1e-4 < abs(dt_val) < best_dt:
-                            best_dt = abs(dt_val)
-                            best_nb = nb_p
-                            neighbor_is_after = dt_val > 0
-                    elif best_nb is None:
-                        best_nb = nb_p
-                        best_dt = opts.burst_delta_t_sec
-                        neighbor_is_after = nb_p.name > input_path.name
-                if best_nb is not None:
-                    neighbor_path = best_nb
-                    delta_t = best_dt
+                        if dt_val > 1e-4 and (best_after is None or dt_val < best_after[0]):
+                            best_after = (dt_val, nb_p)
+                        elif dt_val < -1e-4 and (best_before is None or abs(dt_val) < best_before[0]):
+                            best_before = (abs(dt_val), nb_p)
+                    else:
+                        if nb_p.name > input_path.name and best_after is None:
+                            best_after = (opts.burst_delta_t_sec, nb_p)
+                        elif nb_p.name < input_path.name and best_before is None:
+                            best_before = (opts.burst_delta_t_sec, nb_p)
+
+                if best_after is not None:
+                    delta_t, neighbor_path = best_after
+                    neighbor_is_after = True
+                    if best_before is not None:
+                        second_delta_t, second_neighbor_path = best_before
+                elif best_before is not None:
+                    delta_t, neighbor_path = best_before
+                    neighbor_is_after = False
 
     if progress_cb:
         progress_cb(0.20, "加载原始图像数据 (保持原生位深与色域)...")
 
     img, extra = load_photo_native(input_path)
     h, w = img.shape[:2]
-
     solver = PhotoRollingShutterSolver(readout_ms=readout_ms, onnx_model_path=opts.onnx_model_path)
 
     if progress_cb:
@@ -238,10 +265,21 @@ def repair_photo(
     if opts.guide_lines:
         warp = solver.solve_from_guide_lines(h, w, opts.guide_lines)
     elif neighbor_path is not None and neighbor_path.exists():
-        nb_img, _ = load_photo_native(neighbor_path)
-        if nb_img.shape[:2] == (h, w):
+        nb1, _ = load_photo_native(neighbor_path)
+        nb2 = None
+        if second_neighbor_path is not None and second_neighbor_path.exists():
+            nb2_cand, _ = load_photo_native(second_neighbor_path)
+            if nb2_cand.shape[:2] == (h, w):
+                nb2 = nb2_cand
+        if nb1.shape[:2] == (h, w):
             warp = solver.solve_burst(
-                img, nb_img, delta_t_sec=delta_t, neighbor_is_after=neighbor_is_after, mode=opts.burst_mode
+                img,
+                nb1,
+                delta_t_sec=delta_t,
+                neighbor_is_after=neighbor_is_after,
+                mode=opts.burst_mode,
+                second_neighbor_img=nb2,
+                second_delta_t_sec=second_delta_t,
             )
         else:
             warp = solver.solve_single_geometric(img)
@@ -255,7 +293,7 @@ def repair_photo(
     if progress_cb:
         progress_cb(0.70, "GPU 原数据域高精度重采样...")
 
-    with ResamplerEngine(backend=opts.backend) as resampler:
+    with ResamplerEngine(backend=opts.backend, kernel=opts.kernel) as resampler:
         repaired = resampler.remap(img, warp, crop_box=crop_box)
         used_backend = resampler.backend_description
 

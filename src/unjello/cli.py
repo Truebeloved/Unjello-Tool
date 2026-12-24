@@ -81,6 +81,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
             readout_ms_override=args.readout_ms,
             engine_mode=args.engine,
             backend=args.backend,
+            kernel=args.kernel,
             gyro_file_override=Path(args.gyro) if args.gyro else None,
             output_master_codec=args.codec,
         )
@@ -104,6 +105,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
             keep_aspect=args.keep_aspect,
             readout_ms_override=args.readout_ms,
             backend=args.backend,
+            kernel=args.kernel,
             burst_neighbor_path=Path(args.burst_neighbor) if args.burst_neighbor else None,
         )
         res_p = repair_photo(src, output_path=out, options=opts_p)
@@ -135,7 +137,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_rep = sub.add_parser("repair", help="修复单个视频或照片的果冻效应")
     p_rep.add_argument("input", help="输入视频或照片路径")
     p_rep.add_argument("-o", "--output", help="输出路径 (默认自动在原目录生成 *_unjello)")
-    p_rep.add_argument("--backend", choices=("auto", "cuda", "gpu_gl", "cpu"), default="auto", help="GPU/CPU 重采样后端")
+    p_rep.add_argument("--backend", choices=("auto", "cuda", "gpu_gl", "opencl", "cpu"), default="auto", help="GPU/CPU 重采样后端")
+    p_rep.add_argument("--kernel", choices=("antiring", "catmull_rom", "fast_cubic"), default="antiring", help="重采样算子核 (默认抗振铃 Catmull-Rom)")
     p_rep.add_argument("--engine", choices=("auto", "gyro", "visual_hybrid", "visual_scanline"), default="auto", help="视频求解引擎")
     p_rep.add_argument("--codec", choices=("same", "prores_hq", "h265_10bit", "h264"), default="same", help="视频无损母版封装")
     p_rep.add_argument("--readout-ms", type=float, default=None, help="手动覆盖传感器读出时间 (毫秒)")

@@ -60,23 +60,20 @@
 
 ---
 
-## 4. 全厂商 GPU 自动适配架构
+## 4. 四层自愈式全硬件算子架构
 
-UnJello 在启动时自动执行多层次硬件探测（`src/unjello/hardware.py`）：
+UnJello 在启动时自动执行多层次硬件探测（`src/unjello/hardware.py`），并拦截伪装成 GPU 的软件渲染器（Microsoft Basic / GDI Generic / llvmpipe）：
 
-1. **适配器枚举**：通过 Windows `dxgi.dll` 枚举所有物理显卡的精确名称、厂商 ID（NVIDIA `0x10DE` / Intel `0x8086` / AMD `0x1002`）与独立/共享显存。
-2. **重采样后端自动选择**：
-   - 优先级 1：**CUDA Fast-Path**（检测到 NVIDIA GPU + CUDA 运行时）
-   - 优先级 2：**OpenGL 3.3+ GPU Shader（ModernGL）**（Intel Arc B390、NVIDIA RTX、AMD 100% 原生免驱动配置直跑 32-bit 浮点纹理 Catmull-Rom 重采样）
-   - 优先级 3：**CPU 32-bit Float 高精度兜底**（OpenCV Lanczos4 / Cubic）
-3. **AI 推理后端自动选择（ONNX Runtime）**：
-   - `TensorrtExecutionProvider` -> `CUDAExecutionProvider`（RTX 3060 12GB 满血）
-   - `OpenVINOExecutionProvider` / `DmlExecutionProvider`（Intel Arc B390 / AMD 原生加速）
-   - `CPUExecutionProvider`（兜底）
-4. **视频硬件编解码自动探测（FFmpeg）**：
-   - NVIDIA -> `nvdec` / `hevc_nvenc` / `h264_nvenc`
-   - Intel Arc -> `qsv` / `d3d11va` / `hevc_qsv` / `h264_qsv`
-   - 兜底 -> 10-bit `libx265` / `prores_ks`（保证母版色彩精度）
+1. **适配器枚举**：通过 Windows `dxgi.dll` 枚举所有物理显卡的精确名称、厂商 ID（NVIDIA `0x10DE` / Intel `0x8086` / AMD `0x1002`）与独立/共享显存，同时探测 `OpenCL` 与 `CUDA` 运行时。
+2. **四层自愈重采样算子路由（`src/unjello/resampler/`）**：
+   - **Tier 1 — NVIDIA CUDA Custom RawKernel**：融合抗振铃 Catmull-Rom + 紧致位移网格 + GPU 裁切，发挥 RTX 3060 12GB 满血算力；
+   - **Tier 2 — OpenGL 3.3+ Zero-Copy Anti-Ringing Shader**：支持原生 3 通道 `RGB8 (f1)`、`RGB16 UNORM (nu2)` 与 `RGB32F (f4)` 零拷贝读写，带 2×2 邻域抗振铃包络钳位与自适应显存分块（VRAM Tiling）；
+   - **Tier 3 — Cross-Vendor OpenCL (`cv2.UMat`)**：Intel Arc / AMD / NVIDIA 通用硬件加速，无 OpenGL 场景下无缝接管；
+   - **Tier 4 — SIMD Multi-Threaded CPU Float32**：任意 GPU 运行时异常（OOM / TDR 驱动重置）自动触发分块重试并平滑降级至备用后端，保障长队列零崩溃。
+3. **稳定性防护机制**：
+   - **视频镜头硬切检测（Scene-Cut Guard）**：自动识别剪辑切换点，禁止跨镜头光流与跨镜头时域平滑，防止切点画面撕裂与裁切框塌缩；
+   - **单图抗透视分离（Keystone-Immune IRLS）**：线性分离广角仰拍透视汇聚与果冻斜切，杜绝正常建筑广角照被误掰斜；
+   - **NaN/Inf 与极端位移钳位**：全链路数值消毒 + 非阻塞 FFmpeg 异步管道排空，彻底杜绝长视频管道死锁。
 
 ---
 

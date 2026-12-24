@@ -25,16 +25,17 @@
      - **连拍多帧模式（Burst）**：自动扫描同目录下毫秒级连拍序列（按 `SubSecDateTimeOriginal` 与焦段分组），借助相邻帧精准反推扫描位移。
      - **单图模式**：支持内置直线几何斜切求解（Manhattan / LSD 建筑垂直线约束）、ONNX AI 位移场插件接口，以及**交互式参考线矫正**（手动画 1~2 条本应笔直/竖直的参考线即可精确拉直）。
 
-3. **全显卡自动探测与硬件加速**
-   - 启动即自动通过 Windows DXGI + OpenGL + CUDA + ONNX Runtime 探测本机所有显卡与加速能力：
-     - **NVIDIA 显卡（如 RTX 3060 12GB）**：自动优先启用 **CUDA / TensorRT + NVDEC/NVENC + GPU Shader 重采样**。
-     - **Intel 核显/独显（如 Intel Arc B390）**：自动启用 **OpenGL/Vulkan GPU Shader 重采样 + Intel QSV 10-bit 硬件编解码 + OpenVINO / DirectML**。
-     - **AMD / 其他显卡**：自动启用 **DirectML + OpenGL GPU Shader**，极端情况下平滑降级至 32-bit 浮点 CPU 兜底。
+3. **四层自愈式全显卡硬件加速架构**
+   - 启动即自动通过 Windows DXGI + CUDA + OpenGL + OpenCL + ONNX Runtime 探测本机硬件（自动拦截并跳过 RDP/软件渲染器）：
+     - **层级 1 — NVIDIA CUDA 定制 RawKernel**（如 RTX 3060 12GB）：融合抗振铃 Catmull-Rom + 紧致位移网格插值 + GPU 端直接裁切 + NVDEC/NVENC。
+     - **层级 2 — OpenGL 3.3+ 零拷贝原生位深 Shader**（如 Intel Arc B390 / NVIDIA / AMD）：原生 3 通道 `RGB8` / **16-bit UNORM `RGB16 (nu2)`** 零转换直传直读，内置 **抗振铃（Anti-Ringing）16-tap Catmull-Rom** 算子与 **自适应显存分块（VRAM Tiling）**（轻松处理 50MP–100MP RAW 与 8K 素材，零接缝不爆显存）。
+     - **层级 3 — 跨厂商 OpenCL GPU 算子（`cv2.UMat`）**：Intel / AMD / NVIDIA 驱动自带，无 OpenGL 环境（如远程桌面）无缝接管。
+     - **层级 4 — 多线程 SIMD CPU Float32 + 运行时自愈降级**：若任意 GPU 后端在批处理中发生显存不足或驱动超时重置，引擎自动切换分块重试并平滑降级至备用后端，队列绝不中断。
 
-4. **三合一形态：原生桌面工具 + CLI 命令行 + DaVinci OFX 插件**
-   - **原生桌面工具**：经典 Windows 系统工具箱界面（菜单栏 + 紧凑图标栏 + 类似设备管理器的硬件/队列树状列表 + 参数面板与前后对比预览）。
-   - **CLI 命令行**：`unjello probe` / `unjello hwinfo` / `unjello repair`，方便批处理脚本自动化。
-   - **DaVinci Resolve OpenFX 插件源码**（`plugins/ofx/`）：原生 C++ 32-bit 浮点插件骨架，支持在剪辑/调色时间线上直接挂载，免二次转码。
+4. **三合一形态：原生 HiDPI 桌面工具 + CLI 命令行 + DaVinci OFX 插件**
+   - **原生桌面工具**：经典 Windows 系统工具箱界面（Per-Monitor DPI v2 感知，2K/3K/4K 高分屏 150%/200% 缩放下文字与矢量重绘图标锐利清晰，内置 4K GPU 测速与照片参考线校准）。
+   - **CLI 命令行**：`unjello probe` / `unjello hwinfo` / `unjello repair --backend ... --kernel antiring`。
+   - **DaVinci Resolve OpenFX 插件源码**（`plugins/ofx/`）：原生 C++ 32-bit 浮点插件（支持 1D 4-tap 极速路径与 9:16 竖屏扫描轴），直接在调色时间线挂载免转码。
 
 ---
 

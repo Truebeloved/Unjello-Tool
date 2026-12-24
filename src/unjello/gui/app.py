@@ -1,14 +1,21 @@
-"""Classic Windows System Utility GUI for UnJello (Device Manager / CPU-Z / HWiNFO aesthetic)."""
+"""Classic Windows System Utility GUI for UnJello (Device Manager / CPU-Z / HWiNFO aesthetic).
+
+Full Per-Monitor DPI v2 support for razor-sharp ClearType rendering on 2K/3K/4K HiDPI displays
+(100% / 125% / 150% / 200% scaling) with zero bitmap blurring.
+"""
 
 from __future__ import annotations
 
-import os
+import ctypes
 import queue
+import sys
 import threading
+import time
 import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from tkinter import font as tkfont
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -31,7 +38,49 @@ from ..pipeline.photo_pipe import PhotoRepairOptions, load_photo_native, repair_
 from ..pipeline.video_pipe import VideoRepairOptions, repair_video
 from ..resampler.engine import ResamplerEngine
 from ..solver.photo_solver import GuideLine, PhotoRollingShutterSolver
+from ..solver.warp_field import WarpField
 from .icons import build_classic_icons
+
+
+def enable_windows_hidpi() -> None:
+    """Enable Windows Per-Monitor DPI Awareness v2 BEFORE creating any Tk root window."""
+    if sys.platform != "win32":
+        return
+    try:
+        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
+        ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        return
+    except Exception:
+        pass
+    try:
+        # PROCESS_PER_MONITOR_DPI_AWARE = 2
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        return
+    except Exception:
+        pass
+    try:
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def detect_window_dpi_scale(root: tk.Tk) -> float:
+    """Query true physical monitor DPI scale (e.g. 1.0, 1.5, 2.0)."""
+    if sys.platform == "win32":
+        try:
+            root.update_idletasks()
+            dpi = ctypes.windll.user32.GetDpiForWindow(root.winfo_id())
+            if dpi >= 96:
+                return float(dpi) / 96.0
+        except Exception:
+            pass
+    try:
+        fpix = float(root.winfo_fpixels("1i"))
+        if fpix >= 72.0:
+            return fpix / 96.0
+    except Exception:
+        pass
+    return 1.0
 
 
 @dataclass
@@ -47,19 +96,28 @@ class QueueTask:
 
 
 class UnJelloApp(tk.Tk):
-    """Native classic Windows utility interface for UnJello."""
+    """Native HiDPI classic Windows utility interface for UnJello."""
 
     def __init__(self) -> None:
+        enable_windows_hidpi()
         super().__init__()
+        self.dpi_scale = detect_window_dpi_scale(self)
+
         self.title(f"{__app_name__} v{__version__} — 开源无损果冻效应修复工具")
-        self.geometry("1160x720")
-        self.minsize(920, 580)
-
-        # Classic Windows system palette
         self.configure(bg="#F0F0F0")
-        self._configure_classic_style()
 
-        self.icons = build_classic_icons(self)
+        # Scale default window cleanly to physical screen without overflowing
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        win_w = min(int(sw * 0.88), self._s(1140))
+        win_h = min(int(sh * 0.86), self._s(700))
+        pos_x = max(0, (sw - win_w) // 2)
+        pos_y = max(0, (sh - win_h) // 2 - self._s(16))
+        self.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
+        self.minsize(min(sw - 40, self._s(880)), min(sh - 60, self._s(540)))
+
+        self._configure_classic_style()
+        self.icons = build_classic_icons(self, scale=self.dpi_scale)
         self.db = CameraDatabase()
         self.hw_profile: Optional[HardwareProfile] = None
         self.tasks: Dict[str, QueueTask] = {}
@@ -81,6 +139,7 @@ class UnJelloApp(tk.Tk):
 
         # Parameter variables
         self.var_backend = tk.StringVar(value="auto")
+        self.var_kernel = tk.StringVar(value="antiring")
         self.var_video_engine = tk.StringVar(value="auto")
         self.var_master_codec = tk.StringVar(value="same")
         self.var_auto_crop = tk.BooleanVar(value=True)
@@ -93,10 +152,16 @@ class UnJelloApp(tk.Tk):
         self._build_main_panes()
         self._build_statusbar()
 
-        # Run initial hardware detection asynchronously so window opens instantaneously
-        self._log("UnJello 原生系统级引擎启动中，正在枚举 GPU 与媒体硬件...")
-        self.after(50, self._refresh_hardware)
+        self._log(
+            f"UnJello v{__version__} 原生 HiDPI 引擎启动 (显示缩放={self.dpi_scale:.2f}x, "
+            f"屏幕={sw}x{sh})，正在枚举 GPU 与媒体硬件..."
+        )
+        self.after(40, self._refresh_hardware)
         self.after(80, self._poll_ui_queue)
+
+    def _s(self, px: int) -> int:
+        """Scale a 96-DPI logical pixel value into crisp physical pixels."""
+        return max(1, int(round(px * self.dpi_scale)))
 
     def _configure_classic_style(self) -> None:
         style = ttk.Style(self)
@@ -106,12 +171,27 @@ class UnJelloApp(tk.Tk):
                 style.theme_use(preferred)
                 break
 
-        default_font = ("Microsoft YaHei UI", 9)
-        style.configure(".", font=default_font)
-        style.configure("Treeview", rowheight=22, font=default_font, background="#FFFFFF", fieldbackground="#FFFFFF")
-        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"))
+        # Under Per-Monitor DPI v2, Tk auto-scales pt sizes via DPI — keep 9pt crisp!
+        ui_font = ("Microsoft YaHei UI", 9)
+        bold_font = ("Microsoft YaHei UI", 9, "bold")
+        f_measure = tkfont.Font(root=self, family="Microsoft YaHei UI", size=9)
+        line_h = int(f_measure.metrics("linespace"))
+        row_h = max(self._s(24), line_h + self._s(6))
+
+        style.configure(".", font=ui_font)
+        style.configure(
+            "Treeview",
+            rowheight=row_h,
+            font=ui_font,
+            background="#FFFFFF",
+            fieldbackground="#FFFFFF",
+            indent=self._s(20),
+        )
+        style.configure("Treeview.Heading", font=bold_font, padding=(self._s(6), self._s(3)))
+        style.configure("TNotebook.Tab", padding=(self._s(10), self._s(4)))
+        style.configure("TButton", padding=(self._s(8), self._s(3)))
         style.configure("Classic.TFrame", background="#F0F0F0")
-        style.configure("Status.TLabel", background="#F0F0F0", relief="sunken", padding=(6, 2))
+        style.configure("Status.TLabel", background="#F0F0F0", relief="sunken", padding=(self._s(6), self._s(2)))
 
     def _build_menubar(self) -> None:
         menubar = tk.Menu(self)
@@ -136,6 +216,8 @@ class UnJelloApp(tk.Tk):
 
         m_eng = tk.Menu(menubar, tearoff=0)
         m_eng.add_command(label="重新扫描 GPU 与硬件加速后端", command=self._refresh_hardware)
+        m_eng.add_command(label="运行 GPU vs CPU 4K 重采样性能基准测试", command=self._cmd_gpu_benchmark)
+        m_eng.add_separator()
         m_eng.add_command(label="查看内置相机传感器读出时间库", command=self._cmd_show_camera_db)
         menubar.add_cascade(label="引擎(E)", menu=m_eng)
 
@@ -157,29 +239,30 @@ class UnJelloApp(tk.Tk):
                 compound=tk.LEFT,
                 command=cmd,
                 bg="#F0F0F0",
-                activebackground="#E2ECF7",
+                activebackground="#DCEAF9",
                 relief="flat",
                 bd=1,
-                padx=6,
-                pady=3,
+                padx=self._s(7),
+                pady=self._s(3),
                 font=("Microsoft YaHei UI", 9),
             )
-            btn.pack(side=tk.LEFT, padx=1, pady=2)
+            btn.pack(side=tk.LEFT, padx=self._s(1), pady=self._s(2))
             return btn
 
         add_btn("添加文件", "photo", self._cmd_add_files)
         add_btn("扫描目录", "folder", self._cmd_add_folder)
-        ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=4, pady=3)
+        ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=self._s(5), pady=self._s(4))
         self.btn_start = add_btn("开始修复", "play", self._cmd_start_queue)
         self.btn_stop = add_btn("停止", "stop", self._cmd_stop_queue)
-        ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=4, pady=3)
+        ttk.Separator(bar, orient=tk.VERTICAL).pack(side=tk.LEFT, fill=tk.Y, padx=self._s(5), pady=self._s(4))
         add_btn("硬件检测", "refresh", self._refresh_hardware)
+        add_btn("GPU 测速", "bench", self._cmd_gpu_benchmark)
         add_btn("参考线校准", "ruler", lambda: self.notebook.select(1))
         add_btn("清空队列", "clear", self._cmd_clear_queue)
 
     def _build_main_panes(self) -> None:
         paned = ttk.PanedWindow(self, orient=tk.HORIZONTAL)
-        paned.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=4, pady=4)
+        paned.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=self._s(5), pady=self._s(5))
 
         # LEFT PANE: Classic Device-Manager-style hierarchical TreeView
         left_frame = tk.Frame(paned, bg="#FFFFFF", bd=1, relief="sunken")
@@ -189,9 +272,9 @@ class UnJelloApp(tk.Tk):
         self.tree.heading("#0", text="设备与任务树 (UnJello)", anchor=tk.W)
         self.tree.heading("info", text="路由 / 格式摘要", anchor=tk.W)
         self.tree.heading("status", text="状态", anchor=tk.W)
-        self.tree.column("#0", width=260, minwidth=180)
-        self.tree.column("info", width=165, minwidth=100)
-        self.tree.column("status", width=65, minwidth=55, stretch=False)
+        self.tree.column("#0", width=self._s(270), minwidth=self._s(180))
+        self.tree.column("info", width=self._s(175), minwidth=self._s(100))
+        self.tree.column("status", width=self._s(70), minwidth=self._s(55), stretch=False)
 
         y_scroll = ttk.Scrollbar(left_frame, orient=tk.VERTICAL, command=self.tree.yview)
         self.tree.configure(yscrollcommand=y_scroll.set)
@@ -213,95 +296,100 @@ class UnJelloApp(tk.Tk):
         self.notebook.pack(fill=tk.BOTH, expand=True)
 
         # Tab 1: Properties & Parameters (CPU-Z / Device Manager style)
-        tab_props = ttk.Frame(self.notebook, padding=6)
+        tab_props = ttk.Frame(self.notebook, padding=self._s(6))
         self.notebook.add(tab_props, text="属性与参数配置")
 
-        prop_box = ttk.LabelFrame(tab_props, text="当前选中项详细属性", padding=4)
+        prop_box = ttk.LabelFrame(tab_props, text="当前选中项详细属性", padding=self._s(5))
         prop_box.pack(fill=tk.BOTH, expand=True)
 
-        self.prop_tree = ttk.Treeview(prop_box, columns=("val",), show="headings", height=13)
-        self.prop_tree.heading("#0", text="")
-        self.prop_tree["columns"] = ("key", "val")
+        self.prop_tree = ttk.Treeview(prop_box, columns=("key", "val"), show="headings", height=12)
         self.prop_tree.heading("key", text="属性字段", anchor=tk.W)
         self.prop_tree.heading("val", text="检测值 / 参数", anchor=tk.W)
-        self.prop_tree.column("key", width=210, minwidth=150, stretch=False)
-        self.prop_tree.column("val", width=360, minwidth=200)
+        self.prop_tree.column("key", width=self._s(220), minwidth=self._s(150), stretch=False)
+        self.prop_tree.column("val", width=self._s(380), minwidth=self._s(200))
         prop_scroll = ttk.Scrollbar(prop_box, orient=tk.VERTICAL, command=self.prop_tree.yview)
         self.prop_tree.configure(yscrollcommand=prop_scroll.set)
         self.prop_tree.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         prop_scroll.pack(side=tk.RIGHT, fill=tk.Y)
 
         # Bottom parameters panel
-        cfg_box = ttk.LabelFrame(tab_props, text="修复引擎与无损封装参数", padding=6)
-        cfg_box.pack(fill=tk.X, pady=(6, 0))
+        cfg_box = ttk.LabelFrame(tab_props, text="修复引擎与无损封装参数", padding=self._s(6))
+        cfg_box.pack(fill=tk.X, pady=(self._s(6), 0))
 
-        # Row 0
-        ttk.Label(cfg_box, text="GPU 加速后端:").grid(row=0, column=0, sticky=tk.W, padx=4, pady=3)
+        px = self._s(4)
+        py = self._s(3)
+        ttk.Label(cfg_box, text="GPU 加速后端:").grid(row=0, column=0, sticky=tk.W, padx=px, pady=py)
         ttk.Combobox(
             cfg_box,
             textvariable=self.var_backend,
-            values=("auto", "cuda", "gpu_gl", "cpu"),
+            values=("auto", "cuda", "gpu_gl", "opencl", "cpu"),
             state="readonly",
             width=16,
-        ).grid(row=0, column=1, sticky=tk.W, padx=4, pady=3)
+        ).grid(row=0, column=1, sticky=tk.W, padx=px, pady=py)
 
-        ttk.Label(cfg_box, text="视频解算策略:").grid(row=0, column=2, sticky=tk.W, padx=(12, 4), pady=3)
+        ttk.Label(cfg_box, text="重采样算子核:").grid(row=0, column=2, sticky=tk.W, padx=(self._s(14), px), pady=py)
         ttk.Combobox(
             cfg_box,
-            textvariable=self.var_video_engine,
-            values=("auto", "gyro", "visual_hybrid", "visual_scanline"),
+            textvariable=self.var_kernel,
+            values=("antiring", "catmull_rom", "fast_cubic"),
             state="readonly",
             width=18,
-        ).grid(row=0, column=3, sticky=tk.W, padx=4, pady=3)
+        ).grid(row=0, column=3, sticky=tk.W, padx=px, pady=py)
 
-        # Row 1
-        ttk.Label(cfg_box, text="视频封装母版:").grid(row=1, column=0, sticky=tk.W, padx=4, pady=3)
+        ttk.Label(cfg_box, text="视频封装母版:").grid(row=1, column=0, sticky=tk.W, padx=px, pady=py)
         ttk.Combobox(
             cfg_box,
             textvariable=self.var_master_codec,
             values=("same", "prores_hq", "h265_10bit", "h264"),
             state="readonly",
             width=16,
-        ).grid(row=1, column=1, sticky=tk.W, padx=4, pady=3)
+        ).grid(row=1, column=1, sticky=tk.W, padx=px, pady=py)
 
-        ttk.Label(cfg_box, text="传感器读出时间 (ms):").grid(row=1, column=2, sticky=tk.W, padx=(12, 4), pady=3)
-        ttk.Entry(cfg_box, textvariable=self.var_readout_override, width=20).grid(
-            row=1, column=3, sticky=tk.W, padx=4, pady=3
+        ttk.Label(cfg_box, text="视频解算策略:").grid(row=1, column=2, sticky=tk.W, padx=(self._s(14), px), pady=py)
+        ttk.Combobox(
+            cfg_box,
+            textvariable=self.var_video_engine,
+            values=("auto", "gyro", "visual_hybrid", "visual_scanline"),
+            state="readonly",
+            width=18,
+        ).grid(row=1, column=3, sticky=tk.W, padx=px, pady=py)
+
+        ttk.Label(cfg_box, text="传感器读出时间 (ms):").grid(row=2, column=0, sticky=tk.W, padx=px, pady=py)
+        ttk.Entry(cfg_box, textvariable=self.var_readout_override, width=18).grid(
+            row=2, column=1, sticky=tk.W, padx=px, pady=py
         )
 
-        # Row 2
         ttk.Checkbutton(cfg_box, text="自动安全裁切 (消除黑边)", variable=self.var_auto_crop).grid(
-            row=2, column=0, columnspan=2, sticky=tk.W, padx=4, pady=3
+            row=2, column=2, sticky=tk.W, padx=(self._s(14), px), pady=py
         )
         ttk.Checkbutton(cfg_box, text="保持原始画幅比例", variable=self.var_keep_aspect).grid(
-            row=2, column=2, columnspan=2, sticky=tk.W, padx=(12, 4), pady=3
+            row=2, column=3, sticky=tk.W, padx=px, pady=py
         )
 
-        # Row 3
-        ttk.Label(cfg_box, text="输出目录:").grid(row=3, column=0, sticky=tk.W, padx=4, pady=3)
+        ttk.Label(cfg_box, text="输出目录:").grid(row=3, column=0, sticky=tk.W, padx=px, pady=py)
         ttk.Entry(cfg_box, textvariable=self.var_output_dir, state="readonly", width=44).grid(
-            row=3, column=1, columnspan=2, sticky=tk.EW, padx=4, pady=3
+            row=3, column=1, columnspan=2, sticky=tk.EW, padx=px, pady=py
         )
         ttk.Button(cfg_box, text="更改...", command=self._cmd_choose_output_dir, width=8).grid(
-            row=3, column=3, sticky=tk.W, padx=4, pady=3
+            row=3, column=3, sticky=tk.W, padx=px, pady=py
         )
         cfg_box.columnconfigure(2, weight=1)
 
         # Tab 2: Interactive Photo Preview & Reference Guide-Line Canvas
-        tab_prev = ttk.Frame(self.notebook, padding=6)
+        tab_prev = ttk.Frame(self.notebook, padding=self._s(6))
         self.notebook.add(tab_prev, text="照片预览与参考线校准")
 
         prev_ctrl = ttk.Frame(tab_prev)
-        prev_ctrl.pack(fill=tk.X, pady=(0, 4))
+        prev_ctrl.pack(fill=tk.X, pady=(0, self._s(5)))
         ttk.Label(
             prev_ctrl,
-            text="在左侧选中照片后，按住鼠标左键沿歪斜的电线杆/墙角画 1~2 条竖直参考线：",
+            text="选中照片后按住左键沿歪斜电线杆/墙角画 1~2 条竖直参考线：",
         ).pack(side=tk.LEFT)
-        ttk.Button(prev_ctrl, text="清除参考线", command=self._cmd_clear_guides).pack(side=tk.RIGHT, padx=2)
-        ttk.Button(prev_ctrl, text="GPU 实时预览校正", command=self._cmd_preview_photo).pack(side=tk.RIGHT, padx=2)
+        ttk.Button(prev_ctrl, text="清除参考线", command=self._cmd_clear_guides).pack(side=tk.RIGHT, padx=self._s(2))
+        ttk.Button(prev_ctrl, text="GPU 实时预览校正", command=self._cmd_preview_photo).pack(side=tk.RIGHT, padx=self._s(2))
         ttk.Checkbutton(
             prev_ctrl, text="显示校正后", variable=self._show_after_var, command=self._redraw_preview_canvas
-        ).pack(side=tk.RIGHT, padx=6)
+        ).pack(side=tk.RIGHT, padx=self._s(6))
 
         self.preview_canvas = tk.Canvas(tab_prev, bg="#202020", bd=1, relief="sunken", cursor="crosshair")
         self.preview_canvas.pack(fill=tk.BOTH, expand=True)
@@ -311,7 +399,7 @@ class UnJelloApp(tk.Tk):
         self.preview_canvas.bind("<Configure>", lambda _e: self._redraw_preview_canvas())
 
         # Tab 3: Diagnostic Log
-        tab_log = ttk.Frame(self.notebook, padding=6)
+        tab_log = ttk.Frame(self.notebook, padding=self._s(6))
         self.notebook.add(tab_log, text="引擎诊断日志")
 
         self.log_text = tk.Text(
@@ -333,15 +421,15 @@ class UnJelloApp(tk.Tk):
         sb.pack(side=tk.BOTTOM, fill=tk.X)
 
         self.lbl_status_gpu = ttk.Label(sb, text="GPU: 正在探测...", style="Status.TLabel", width=44)
-        self.lbl_status_gpu.pack(side=tk.LEFT, padx=2, pady=2)
+        self.lbl_status_gpu.pack(side=tk.LEFT, padx=self._s(2), pady=self._s(2))
 
         self.lbl_status_msg = ttk.Label(sb, text="就绪", style="Status.TLabel")
-        self.lbl_status_msg.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=2, pady=2)
+        self.lbl_status_msg.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=self._s(2), pady=self._s(2))
 
-        self.progress = ttk.Progressbar(sb, mode="determinate", length=180)
-        self.progress.pack(side=tk.RIGHT, padx=4, pady=2)
+        self.progress = ttk.Progressbar(sb, mode="determinate", length=self._s(180))
+        self.progress.pack(side=tk.RIGHT, padx=self._s(4), pady=self._s(2))
 
-    # ---------------- Hardware & Logging ----------------
+    # ---------------- Hardware & Benchmark ----------------
 
     def _log(self, msg: str) -> None:
         self.log_text.configure(state=tk.NORMAL)
@@ -355,6 +443,45 @@ class UnJelloApp(tk.Tk):
             self._ui_queue.put(("hw_done", prof))
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _cmd_gpu_benchmark(self) -> None:
+        self.lbl_status_msg.configure(text="正在运行 4K (3840x2160) GPU vs CPU 几何重采样测速...")
+        self.notebook.select(2)
+
+        def _bench() -> None:
+            try:
+                h, w = 2160, 3840
+                img = np.random.randint(0, 255, (h, w, 3), dtype=np.uint8)
+                warp = WarpField.from_scanline_shear(h, w, shear_x_per_row=0.04)
+
+                with ResamplerEngine(backend="auto") as gpu_eng:
+                    # Warmup
+                    _ = gpu_eng.remap(img, warp)
+                    t0 = time.perf_counter()
+                    for _ in range(5):
+                        _ = gpu_eng.remap(img, warp)
+                    t_gpu = (time.perf_counter() - t0) / 5.0
+                    gpu_name = gpu_eng.backend_description
+
+                with ResamplerEngine(backend="cpu") as cpu_eng:
+                    _ = cpu_eng.remap(img, warp)
+                    t1 = time.perf_counter()
+                    for _ in range(3):
+                        _ = cpu_eng.remap(img, warp)
+                    t_cpu = (time.perf_counter() - t1) / 3.0
+
+                speedup = t_cpu / max(1e-6, t_gpu)
+                msg = (
+                    f"[4K 基准测试完成] 3840x2160 RGB 重采样:\n"
+                    f"  • {gpu_name}: {t_gpu * 1000:.1f} ms/帧 ({1.0 / t_gpu:.1f} FPS)\n"
+                    f"  • CPU Float32 Lanczos4: {t_cpu * 1000:.1f} ms/帧 ({1.0 / t_cpu:.1f} FPS)\n"
+                    f"  • 加速比: {speedup:.2f}x"
+                )
+                self._ui_queue.put(("bench_done", msg))
+            except Exception as exc:
+                self._ui_queue.put(("log", f"[基准测试失败] {exc}"))
+
+        threading.Thread(target=_bench, daemon=True).start()
 
     def _apply_hardware_profile(self, prof: HardwareProfile) -> None:
         self.hw_profile = prof
@@ -378,7 +505,6 @@ class UnJelloApp(tk.Tk):
         self._log(f"[硬件探测完成] 主 GPU: {prof.primary_gpu_name}")
         self._log(f"[自动路由] 重采样={prof.selected_resampler} | AI={prof.selected_ai_backend}")
 
-        # Show hardware table immediately
         self.tree.selection_set(self.node_hw)
         self._show_props(prof.to_rows())
 
@@ -431,7 +557,9 @@ class UnJelloApp(tk.Tk):
                 vm = probe_video(p, db=self.db)
                 t = QueueTask(task_id=tid, path=p, media_type="video", video_meta=vm)
                 self.tasks[tid] = t
-                self._log(f"[加入视频] {p.name} | {vm.width}x{vm.height} {vm.bit_depth}-bit {vm.log_profile} | {vm.recommended_engine}")
+                self._log(
+                    f"[加入视频] {p.name} | {vm.width}x{vm.height} {vm.bit_depth}-bit {vm.log_profile} | {vm.recommended_engine}"
+                )
             else:
                 pm = probe_photo(p, db=self.db)
                 t = QueueTask(task_id=tid, path=p, media_type=mtype, photo_meta=pm)
@@ -526,7 +654,10 @@ class UnJelloApp(tk.Tk):
                     ("文件路径", str(vm.path)),
                     ("分辨率 / 帧率", f"{vm.width} × {vm.height} @ {vm.fps:.3f} fps ({vm.frame_count} 帧)"),
                     ("原始编码 / 像素格式", f"{vm.codec_name} | {vm.pix_fmt} ({vm.bit_depth}-bit)"),
-                    ("色彩与 Log 曲线", f"{vm.log_profile} (primaries={vm.color_primaries or 'auto'}, trc={vm.color_transfer or 'auto'})"),
+                    (
+                        "色彩与 Log 曲线",
+                        f"{vm.log_profile} (prim={vm.color_primaries or 'auto'}, trc={vm.color_transfer or 'auto'})",
+                    ),
                     ("音频轨", "保留 (无损直拷 -c:a copy)" if vm.has_audio else "无音频"),
                     ("识别相机型号", vm.camera_model or "未标注"),
                     ("匹配传感器读出时间", f"{vm.readout_ms:.1f} ms ({vm.readout_source})"),
@@ -579,16 +710,17 @@ class UnJelloApp(tk.Tk):
             if (self._show_after_var.get() and self._preview_repaired_rgb is not None)
             else self._preview_orig_rgb
         )
+        cw = max(100, self.preview_canvas.winfo_width())
+        ch = max(100, self.preview_canvas.winfo_height())
         if img_rgb is None:
             self.preview_canvas.create_text(
-                240, 140, text="在左侧选择一张照片即可预览与绘制参考线", fill="#CCCCCC", font=("Microsoft YaHei UI", 10)
+                cw // 2, ch // 2, text="在左侧选择一张照片即可预览与绘制参考线", fill="#CCCCCC", font=("Microsoft YaHei UI", 10)
             )
             return
 
-        cw = max(100, self.preview_canvas.winfo_width())
-        ch = max(100, self.preview_canvas.winfo_height())
         ih, iw = img_rgb.shape[:2]
-        scale = min((cw - 16) / float(iw), (ch - 16) / float(ih), 1.0)
+        pad = self._s(16)
+        scale = min((cw - pad) / float(iw), (ch - pad) / float(ih), 1.0)
         dw = max(1, int(round(iw * scale)))
         dh = max(1, int(round(ih * scale)))
         ox = (cw - dw) // 2
@@ -596,26 +728,27 @@ class UnJelloApp(tk.Tk):
         self._preview_scale = scale
         self._preview_offset = (ox, oy)
 
-        pil = Image.fromarray(img_rgb).resize((dw, dh), Image.Resampling.BILINEAR)
+        pil = Image.fromarray(img_rgb).resize((dw, dh), Image.Resampling.LANCZOS)
         self._preview_photo_tk = ImageTk.PhotoImage(pil)
         self.preview_canvas.create_image(ox, oy, anchor=tk.NW, image=self._preview_photo_tk)
 
-        # Draw existing user reference lines on original view
         if not self._show_after_var.get() and self._preview_task_id in self.tasks:
             guides = self.tasks[self._preview_task_id].guide_lines or []
+            lw = max(2, self._s(2))
+            r = self._s(4)
             for x1, y1, x2, y2 in guides:
                 cx1, cy1 = ox + x1 * scale, oy + y1 * scale
                 cx2, cy2 = ox + x2 * scale, oy + y2 * scale
-                self.preview_canvas.create_line(cx1, cy1, cx2, cy2, fill="#FF3B30", width=2)
-                self.preview_canvas.create_oval(cx1 - 3, cy1 - 3, cx1 + 3, cy1 + 3, fill="#FFCC00", outline="#000")
-                self.preview_canvas.create_oval(cx2 - 3, cy2 - 3, cx2 + 3, cy2 + 3, fill="#FFCC00", outline="#000")
+                self.preview_canvas.create_line(cx1, cy1, cx2, cy2, fill="#FF3B30", width=lw)
+                self.preview_canvas.create_oval(cx1 - r, cy1 - r, cx1 + r, cy1 + r, fill="#FFCC00", outline="#000")
+                self.preview_canvas.create_oval(cx2 - r, cy2 - r, cx2 + r, cy2 + r, fill="#FFCC00", outline="#000")
 
     def _on_canvas_down(self, event) -> None:
         if self._preview_orig_rgb is None or self._show_after_var.get():
             return
         self._drag_start = (event.x, event.y)
         self._temp_line_id = self.preview_canvas.create_line(
-            event.x, event.y, event.x, event.y, fill="#FFCC00", width=2, dash=(4, 2)
+            event.x, event.y, event.x, event.y, fill="#FFCC00", width=max(2, self._s(2)), dash=(6, 3)
         )
 
     def _on_canvas_drag(self, event) -> None:
@@ -632,7 +765,7 @@ class UnJelloApp(tk.Tk):
             self.preview_canvas.delete(self._temp_line_id)
             self._temp_line_id = None
 
-        if abs(y1 - y0) < 12:
+        if abs(y1 - y0) < self._s(12):
             return
         ox, oy = self._preview_offset
         s = max(1e-6, self._preview_scale)
@@ -668,7 +801,7 @@ class UnJelloApp(tk.Tk):
             warp = solver.solve_single_geometric(img)
 
         crop = warp.compute_safe_crop(keep_aspect=self.var_keep_aspect.get()) if self.var_auto_crop.get() else None
-        with ResamplerEngine(backend=self.var_backend.get()) as eng:
+        with ResamplerEngine(backend=self.var_backend.get(), kernel=self.var_kernel.get()) as eng:
             self._preview_repaired_rgb = eng.remap(img, warp, crop_box=crop)
             self._log(f"[预览完成] {warp.method_name} | {warp.notes} | 后端={eng.backend_description}")
         self._show_after_var.set(True)
@@ -736,6 +869,7 @@ class UnJelloApp(tk.Tk):
         self._stop_event.clear()
         readout_ov = self._parse_readout_override()
         backend = self.var_backend.get()
+        kernel = self.var_kernel.get()
         vid_engine = self.var_video_engine.get()
         master_codec = self.var_master_codec.get()
         auto_crop = self.var_auto_crop.get()
@@ -755,6 +889,7 @@ class UnJelloApp(tk.Tk):
                             readout_ms_override=readout_ov,
                             engine_mode=vid_engine,
                             backend=backend,
+                            kernel=kernel,
                             output_master_codec=master_codec,
                         )
 
@@ -786,6 +921,7 @@ class UnJelloApp(tk.Tk):
                             keep_aspect=keep_aspect,
                             readout_ms_override=readout_ov,
                             backend=backend,
+                            kernel=kernel,
                             guide_lines=task.guide_lines,
                         )
 
@@ -822,6 +958,9 @@ class UnJelloApp(tk.Tk):
                 kind = item[0]
                 if kind == "hw_done":
                     self._apply_hardware_profile(item[1])
+                elif kind == "bench_done":
+                    self._log(item[1])
+                    self.lbl_status_msg.configure(text="GPU 基准测试完成 (详见引擎诊断日志)")
                 elif kind == "log":
                     self._log(item[1])
                 elif kind == "progress":
@@ -848,7 +987,7 @@ class UnJelloApp(tk.Tk):
     def _cmd_show_camera_db(self) -> None:
         win = tk.Toplevel(self)
         win.title("内置相机传感器读出时间库 (Readout Time DB)")
-        win.geometry("760x440")
+        win.geometry(f"{self._s(780)}x{self._s(460)}")
         win.configure(bg="#F0F0F0")
 
         tv = ttk.Treeview(
@@ -861,16 +1000,16 @@ class UnJelloApp(tk.Tk):
         tv.heading("gyro", text="内嵌陀螺仪")
         tv.heading("photo_e", text="照片静音快门 (ms)")
         tv.heading("video_def", text="视频默认读出 (ms)")
-        tv.column("brand", width=90)
-        tv.column("model", width=220)
-        tv.column("gyro", width=120)
-        tv.column("photo_e", width=130, anchor=tk.E)
-        tv.column("video_def", width=130, anchor=tk.E)
+        tv.column("brand", width=self._s(95))
+        tv.column("model", width=self._s(230))
+        tv.column("gyro", width=self._s(130))
+        tv.column("photo_e", width=self._s(140), anchor=tk.E)
+        tv.column("video_def", width=self._s(140), anchor=tk.E)
 
         sc = ttk.Scrollbar(win, orient=tk.VERTICAL, command=tv.yview)
         tv.configure(yscrollcommand=sc.set)
-        tv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(6, 0), pady=6)
-        sc.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, 6), pady=6)
+        tv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(self._s(6), 0), pady=self._s(6))
+        sc.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, self._s(6)), pady=self._s(6))
 
         for c in self.db.cameras:
             tv.insert(
@@ -893,10 +1032,12 @@ class UnJelloApp(tk.Tk):
             "• 仅计算几何位移场，绝不破坏原始 Log 曲线与色彩科学\n"
             "• 常规图/视频同格式保真，厂商私有 RAW 输出标准 Linear DNG\n"
             "• 自动适配 NVIDIA CUDA / Intel Arc / AMD GPU\n"
+            f"• 当前窗口 DPI 缩放: {self.dpi_scale:.2f}x (原生 HiDPI)\n"
             "• MIT 开源协议",
         )
 
 
 def launch_gui() -> None:
+    enable_windows_hidpi()
     app = UnJelloApp()
     app.mainloop()

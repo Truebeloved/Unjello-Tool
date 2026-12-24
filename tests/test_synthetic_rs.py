@@ -1,11 +1,16 @@
-"""End-to-end physical synthetic rolling shutter verification suite.
+"""Comprehensive Multi-Scenario Physical Simulation & Stress Benchmark Suite for UnJello.
 
-Tests:
-  1. GPU ModernGL 32-bit float shader resampler accuracy & HDR/Log dynamic range preservation
-  2. Single-photo automatic rolling shutter geometric unskew + EXIF metadata preservation
-  3. Burst multi-frame photo repair + Spec-compliant 16-bit Linear DNG output validation
-  4. Video Engine A (Gyro 3D Physics) & Engine B (Multi-Frame Optical Flow) + Log color tag preservation
-  5. Classic Native Windows GUI initialization smoke test
+Quantitatively verifies BOTH accuracy (straightness & curvature residual) AND GPU throughput across:
+  1. GPU Shader precision (uint8, uint16, HDR float32) + 4K GPU vs CPU benchmark on host GPU
+  2. Engine A (Gyro 3D SO(3) SLERP): Exact pinhole simulation of pan + 15Hz high-frequency sinusoidal jello wobble
+  3. Engine B (2-Pass 2nd-Order Multi-Frame Optical Flow): Static-start -> rapid-pan + wobble + 10-bit Log preservation
+  4. Engine C (Single-Photo Keystone-Immune IRLS):
+       4a. Normal wide-angle upward-tilted building (0 RS skew -> must NOT falsely skew!)
+       4b. Wide-angle building + 9.0 deg RS skew -> isolates & removes ONLY the 9.0 deg RS skew!
+       4c. Curved / bent pole straightened via 2-segment interactive reference guide-lines
+       4d. EXIF Orientation=6 portrait photo + EXIF Model preservation
+  5. Engine C (3-Frame Accelerating Burst Photo) + Spec-Compliant 16-bit Linear DNG 1.4 Writer
+  6. Windows Per-Monitor HiDPI Native GUI Verification
 """
 
 from __future__ import annotations
@@ -16,11 +21,13 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import cv2
 import numpy as np
 from PIL import Image
+from scipy.spatial.transform import Rotation
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -30,27 +37,41 @@ from unjello.pipeline.dng_writer import write_linear_dng
 from unjello.pipeline.photo_pipe import PhotoRepairOptions, repair_photo
 from unjello.pipeline.video_pipe import VideoRepairOptions, repair_video
 from unjello.resampler.engine import ResamplerEngine
+from unjello.solver.photo_solver import PhotoRollingShutterSolver
 from unjello.solver.warp_field import WarpField
 
 
-def _render_vertical_scene(w: int, h: int, shift_x: float = 0.0, shear_per_row: float = 0.0) -> np.ndarray:
-    """Synthesize a crisp architectural scene with high-contrast vertical pillars & checkerboard texture."""
-    img = np.full((h, w, 3), (220, 225, 232), dtype=np.uint8)
-    cy = (h - 1) * 0.5
-    yy = np.arange(h, dtype=np.float32)
+def _render_vertical_scene(
+    w: int,
+    h: int,
+    shift_x_fn=None,
+    keystone_k: float = 0.0,
+) -> np.ndarray:
+    """Synthesize a crisp architectural scene with high-contrast vertical pillars & texture.
 
-    # Draw 6 crisp vertical pillars shifted by `shift_x + shear_per_row * (y - cy)`
-    pillar_xs = [int(w * f) for f in (0.14, 0.28, 0.42, 0.58, 0.72, 0.86)]
-    colors = [(30, 45, 70), (50, 80, 120), (40, 40, 40), (65, 50, 45), (30, 70, 65), (45, 45, 80)]
+    Args:
+        shift_x_fn: callable(y) -> horizontal pixel offset at scanline y.
+        keystone_k: wide-angle perspective convergence slope at left/right edges (x_norm = +/-1).
+    """
+    img = np.full((h, w, 3), (222, 226, 234), dtype=np.uint8)
+    cy = (h - 1) * 0.5
+    cx = (w - 1) * 0.5
+    pillar_fracs = (0.14, 0.27, 0.40, 0.60, 0.73, 0.86)
+    colors = [(28, 42, 68), (48, 78, 118), (38, 38, 42), (66, 48, 44), (28, 72, 64), (44, 44, 82)]
+
     for y in range(h):
-        dx = shift_x + shear_per_row * (y - cy)
-        for px, col in zip(pillar_xs, colors):
-            x_left = int(round(px + dx - 8))
-            x_right = int(round(px + dx + 8))
-            if x_right > 0 and x_left < w:
-                img[y, max(0, x_left) : min(w, x_right)] = col
-        # Add subtle horizontal cornice bands so optical flow has 2D texture
-        if (y % 48) < 4:
+        dy = y - cy
+        base_shift = float(shift_x_fn(y)) if shift_x_fn is not None else 0.0
+        for pf, col in zip(pillar_fracs, colors):
+            px0 = w * pf
+            x_norm = (px0 - cx) / max(1.0, cx)
+            # Perspective keystone leans symmetric left/right walls inward/outward
+            x_center = px0 + base_shift + (keystone_k * x_norm) * dy
+            x_l = int(round(x_center - max(4, w * 0.014)))
+            x_r = int(round(x_center + max(4, w * 0.014)))
+            if x_r > 0 and x_l < w:
+                img[y, max(0, x_l) : min(w, x_r)] = col
+        if (y % max(20, h // 10)) < 3:
             img[y, :] = (img[y, :].astype(np.int32) * 3 // 4).astype(np.uint8)
     return img
 
@@ -59,27 +80,66 @@ def _measure_median_vertical_tilt_deg(img_rgb: np.ndarray) -> float:
     gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
     lsd = cv2.createLineSegmentDetector(cv2.LSD_REFINE_STD)
     lines, _, _, _ = lsd.detect(gray)
-    assert lines is not None and len(lines) > 0
+    assert lines is not None and len(lines) > 0, "LSD detected no lines"
     angles = []
     for seg in lines.reshape(-1, 4):
         dx = float(seg[2] - seg[0])
         dy = float(seg[3] - seg[1])
-        if math.hypot(dx, dy) < img_rgb.shape[0] * 0.15 or abs(dy) < 1e-3:
+        if math.hypot(dx, dy) < img_rgb.shape[0] * 0.14 or abs(dy) < 1e-3:
             continue
         if dy < 0:
             dx, dy = -dx, -dy
         ang = math.degrees(math.atan2(dx, dy))
-        if abs(ang) < 25.0:
+        if abs(ang) < 28.0:
             angles.append(ang)
-    assert angles, "No vertical pillars detected"
+    assert angles, "No near-vertical pillars found"
     return float(np.median(angles))
 
 
-def test_gpu_shader_float32_precision() -> None:
+def _measure_pillar_waviness_px(img_rgb: np.ndarray) -> float:
+    """Measure peak-to-peak horizontal straightness deviation of dark pillars across image height."""
+    gray = cv2.cvtColor(img_rgb, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape
+    # Track centroid of the central-most dark pillar row-by-row inside [y=12%..88%]
+    y0, y1 = int(h * 0.12), int(h * 0.88)
+    mid_row = gray[h // 2, :]
+    dark = np.where(mid_row < 110)[0]
+    assert len(dark) > 0, "No dark pillar found at mid row"
+    # Pick pillar closest to horizontal center
+    splits = np.where(np.diff(dark) > 3)[0] + 1
+    runs = np.split(dark, splits)
+    best_run = min(runs, key=lambda r: abs(float(np.mean(r)) - w * 0.5))
+    cx_track = float(np.mean(best_run))
+
+    xs = []
+    for y in range(y0, y1):
+        lo = max(0, int(cx_track - 28))
+        hi = min(w, int(cx_track + 28))
+        seg = gray[y, lo:hi]
+        idx = np.where(seg < 120)[0]
+        if len(idx) >= 3:
+            cx_track = lo + float(np.mean(idx))
+            xs.append(cx_track)
+    assert len(xs) > 10, "Failed to track pillar vertically"
+    return float(np.max(xs) - np.min(xs))
+
+
+def _read_video_frames_rgb(path: Path) -> list[np.ndarray]:
+    cap = cv2.VideoCapture(str(path))
+    frames = []
+    while True:
+        ok, bgr = cap.read()
+        if not ok:
+            break
+        frames.append(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+    cap.release()
+    return frames
+
+
+def test_1_gpu_precision_and_4k_benchmark() -> None:
     h, w = 240, 320
-    # Include HDR/linear values > 1.0 to verify ZERO clipping or tone mapping!
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
-    src = np.stack(
+    src_hdr = np.stack(
         [
             0.2 + 2.5 * np.sin(xx * 0.04) ** 2,
             0.5 + 1.8 * np.cos(yy * 0.05) ** 2,
@@ -87,217 +147,455 @@ def test_gpu_shader_float32_precision() -> None:
         ],
         axis=-1,
     ).astype(np.float32)
+    src_u16 = np.clip(src_hdr * 18000.0, 0, 65535).astype(np.uint16)
+    src_u8 = (src_u16 >> 8).astype(np.uint8)
     warp = WarpField.from_scanline_shear(h, w, shear_x_per_row=0.08)
+    crop = warp.compute_safe_crop()
 
     with ResamplerEngine(backend="gpu_gl") as gpu_eng, ResamplerEngine(backend="cpu") as cpu_eng:
-        assert gpu_eng.active_backend == "gpu_gl", f"Expected gpu_gl, got {gpu_eng.active_backend}"
-        out_gpu = gpu_eng.remap(src, warp)
-        out_cpu = cpu_eng.remap(src, warp)
+        assert gpu_eng.active_backend == "gpu_gl"
+        # HDR float32 precision + unclamped HDR check
+        g_f32 = gpu_eng.remap(src_hdr, warp, crop_box=crop)
+        c_f32 = cpu_eng.remap(src_hdr, warp, crop_box=crop)
+        err_f32 = float(np.mean(np.abs(g_f32[4:-4, 4:-4] - c_f32[4:-4, 4:-4])))
+        assert err_f32 < 1e-2 and float(np.max(g_f32)) > 2.4
 
-        # Interior comparison (avoid 2px border differences between Catmull-Rom vs Lanczos4)
-        diff = np.abs(out_gpu[8:-8, 24:-24] - out_cpu[8:-8, 24:-24])
-        mean_err = float(np.mean(diff))
-        assert mean_err < 1e-2, f"GPU vs CPU float32 divergence too high: {mean_err}"
-        assert float(np.max(out_gpu)) > 2.5, "HDR/linear values > 1.0 must NOT be clamped!"
+        # uint16 (10/12-bit Log & 16-bit Linear RAW) precision check
+        g_u16 = gpu_eng.remap(src_u16, warp, crop_box=crop)
+        c_u16 = cpu_eng.remap(src_u16, warp, crop_box=crop)
+        err_u16 = float(np.mean(np.abs(g_u16.astype(np.float32) - c_u16.astype(np.float32))))
+        assert g_u16.dtype == np.uint16 and err_u16 < 35.0, f"uint16 err too high: {err_u16}"
+
+        # uint8 native RGBA8 fast-path check
+        g_u8 = gpu_eng.remap(src_u8, warp, crop_box=crop)
+        c_u8 = cpu_eng.remap(src_u8, warp, crop_box=crop)
+        err_u8 = float(np.mean(np.abs(g_u8.astype(np.float32) - c_u8.astype(np.float32))))
+        assert g_u8.dtype == np.uint8 and err_u8 < 1.2, f"uint8 err too high: {err_u8}"
+
+        # 4K UHD throughput benchmark (3840x2160 uint8 compact grid + GPU crop)
+        img_4k = np.random.randint(0, 255, (2160, 3840, 3), dtype=np.uint8)
+        warp_4k = WarpField.from_scanline_shear(2160, 3840, shear_x_per_row=0.04)
+        crop_4k = warp_4k.compute_safe_crop()
+
+        _ = gpu_eng.remap(img_4k, warp_4k, crop_box=crop_4k)  # warmup
+        t0 = time.perf_counter()
+        for _ in range(5):
+            _ = gpu_eng.remap(img_4k, warp_4k, crop_box=crop_4k)
+        ms_gpu = (time.perf_counter() - t0) * 1000.0 / 5.0
+
+        _ = cpu_eng.remap(img_4k, warp_4k, crop_box=crop_4k)
+        t1 = time.perf_counter()
+        for _ in range(2):
+            _ = cpu_eng.remap(img_4k, warp_4k, crop_box=crop_4k)
+        ms_cpu = (time.perf_counter() - t1) * 1000.0 / 2.0
+
         print(
-            f"[PASS] GPU Shader Float32 Precision ({gpu_eng.backend_description}) | "
-            f"mean_err={mean_err:.5f} | max_hdr={np.max(out_gpu):.2f}"
+            f"[PASS 1] GPU Precision & 4K Bench ({gpu_eng.backend_description}) | "
+            f"f32_err={err_f32:.5f}, u16_err={err_u16:.1f}/65535, u8_err={err_u8:.2f}/255 | "
+            f"4K: GPU {ms_gpu:.1f}ms ({1000/ms_gpu:.1f} FPS) vs CPU {ms_cpu:.1f}ms ({ms_cpu/ms_gpu:.2f}x speedup)"
         )
 
 
-def test_single_photo_unskew_and_exif() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
-        skew_slope = math.tan(math.radians(9.5))  # 9.5 deg rolling shutter tilt
-        rs_img = _render_vertical_scene(640, 480, shear_per_row=skew_slope)
-
-        src_path = tmp_dir / "skewed_building.jpg"
-        pil_img = Image.fromarray(rs_img)
-        exif = pil_img.getexif()
-        exif[271] = "SONY"
-        exif[272] = "ILCE-7M4"
-        exif[306] = "2026:12:24 22:30:00"
-        pil_img.save(src_path, format="JPEG", quality=98, exif=exif.tobytes())
-
-        before_deg = _measure_median_vertical_tilt_deg(rs_img)
-        res = repair_photo(src_path, options=PhotoRepairOptions(auto_crop=True, backend="auto"))
-        assert res.output_path.exists()
-        assert res.output_path.suffix.lower() == ".jpg"
-
-        repaired_arr = np.array(Image.open(res.output_path).convert("RGB"))
-        after_deg = _measure_median_vertical_tilt_deg(repaired_arr)
-        assert abs(after_deg) < 1.0, f"Expected < 1.0 deg after repair, got {after_deg:.2f} deg"
-
-        out_meta = probe_photo(res.output_path)
-        assert "ILCE-7M4" in out_meta.camera_model, f"EXIF Model lost! got: {out_meta.camera_model}"
-        print(
-            f"[PASS] Single Photo Repair | tilt {before_deg:+.2f}° -> {after_deg:+.2f}° | "
-            f"EXIF Model={out_meta.camera_model} preserved | Backend={res.resampler_backend}"
-        )
-
-
-def test_burst_photo_and_linear_dng() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_dir = Path(tmp)
-        # Simulate horizontal camera pan at 400 px/sec with 60ms silent shutter readout, 100ms burst gap
-        # RS shift across height H=480: total shift = v * T_readout = 400 * 0.06 = 24 px -> slope = 24/480 = 0.05
-        v_px_per_sec = 400.0
-        readout_ms = 60.0
-        dt_burst = 0.1
-        slope = (v_px_per_sec * (readout_ms / 1000.0)) / 480.0
-
-        img0 = _render_vertical_scene(640, 480, shift_x=0.0, shear_per_row=slope)
-        img1 = _render_vertical_scene(640, 480, shift_x=v_px_per_sec * dt_burst, shear_per_row=slope)
-
-        p0 = tmp_dir / "burst_001.png"
-        p1 = tmp_dir / "burst_002.png"
-        Image.fromarray(img0).save(p0)
-        Image.fromarray(img1).save(p1)
-
-        before_deg = _measure_median_vertical_tilt_deg(img0)
-        res = repair_photo(
-            p0,
-            options=PhotoRepairOptions(
-                readout_ms_override=readout_ms,
-                burst_neighbor_path=p1,
-                burst_delta_t_sec=dt_burst,
-                burst_mode="scanline_only",
-            ),
-        )
-        repaired_arr = np.array(Image.open(res.output_path).convert("RGB"))
-        after_deg = _measure_median_vertical_tilt_deg(repaired_arr)
-        assert abs(after_deg) < abs(before_deg) * 0.35, f"Burst unskew failed: {before_deg:.2f} -> {after_deg:.2f}"
-
-        # Verify Spec-Compliant 16-bit Linear DNG writer
-        dng_path = tmp_dir / "linear_raw_out.dng"
-        rgb16 = (repaired_arr.astype(np.uint16) * 257)
-        write_linear_dng(dng_path, rgb16, camera_make="Sony", camera_model="ILCE-7M4")
-        raw_bytes = dng_path.read_bytes()
-        assert raw_bytes[:4] == b"II\x2a\x00", "Invalid TIFF/DNG little-endian header"
-        # Check DNGVersion tag (50706 = 0xC612) and Photometric LinearRaw (34892 = 0x884C) exist in IFD
-        assert struct.pack("<H", 50706) in raw_bytes[:1024], "Missing DNGVersion tag 50706"
-        assert struct.pack("<H", 34892) in raw_bytes[:1024], "Missing LinearRaw Photometric tag 34892"
-        print(
-            f"[PASS] Burst Photo ({before_deg:+.2f}° -> {after_deg:+.2f}°) & "
-            f"16-bit Linear DNG Writer ({dng_path.stat().st_size // 1024} KB)"
-        )
-
-
-def test_video_gyro_and_visual_log_preservation() -> None:
+def test_2_gyro_3d_slerp_pan_and_15hz_wobble() -> None:
+    """Exact pinhole 3D rolling-shutter forward simulation with pan + 15Hz high-frequency jello wobble."""
     ffmpeg_exe = find_ffmpeg_executable()
     assert ffmpeg_exe is not None
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
-        w, h, fps, n_frames = 384, 256, 25.0, 12
-        readout_ms = 24.0  # duty cycle = 24ms / 40ms = 0.60
-        vx_per_frame = 20.0  # pan speed in px/frame
-        # Rolling shutter shear slope = (vx_per_frame * duty_cycle) / h
-        slope = (vx_per_frame * (readout_ms / (1000.0 / fps))) / float(h)
+        w, h, fps, n_frames = 448, 288, 25.0, 12
+        readout_ms = 28.0
+        readout_sec = readout_ms / 1000.0
+        fx = w * 0.98
+        cx, cy = (w - 1) * 0.5, (h - 1) * 0.5
 
-        # Write synthetic 10-bit Log-tagged MP4 (bt2020 + arib-std-b67 HLG/Log metadata)
-        src_vid = tmp_dir / "synthetic_log10bit.mp4"
+        # True world texture (wide static building facade rendered in global-shutter pinhole frame)
+        world_w, world_h = w * 2, h * 2
+        world_img = _render_vertical_scene(world_w, world_h)
+        wcx, wcy = (world_w - 1) * 0.5, (world_h - 1) * 0.5
+
+        # Camera yaw angle theta_y(t) = 0.65*t + 0.045*sin(2*pi*15*t)  (steady pan + 15Hz high-freq wobble!)
+        # Derivative angular velocity omega_y(t) = 0.65 + 0.045 * 2*pi*15 * cos(2*pi*15*t)
+        def theta_y(t: float) -> float:
+            return 0.65 * t + 0.045 * math.sin(2.0 * math.pi * 15.0 * t)
+
+        def omega_y(t: float) -> float:
+            return 0.65 + 0.045 * (2.0 * math.pi * 15.0) * math.cos(2.0 * math.pi * 15.0 * t)
+
+        # Forward-render physically exact rolling shutter frames via R_c2w(t_row)
+        src_vid = tmp_dir / "wobble_gyro_test.mp4"
         cmd = [
-            ffmpeg_exe,
-            "-y",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "rawvideo",
-            "-pix_fmt",
-            "rgb24",
-            "-s",
-            f"{w}x{h}",
-            "-r",
-            str(fps),
-            "-i",
-            "pipe:0",
-            "-c:v",
-            "libx265",
-            "-crf",
-            "14",
-            "-pix_fmt",
-            "yuv420p10le",
-            "-color_primaries",
-            "bt2020",
-            "-color_trc",
-            "arib-std-b67",
-            "-colorspace",
-            "bt2020nc",
-            "-x265-params",
-            "log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
-            "-tag:v",
-            "hvc1",
-            str(src_vid),
+            ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "pipe:0",
+            "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", str(src_vid),
         ]
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
         assert proc.stdin is not None
+
+        xs = (np.arange(w, dtype=np.float64) - cx) / fx
+        ys = (np.arange(h, dtype=np.float64) - cy) / fx
+        before_waviness = []
+
+        for fidx in range(n_frames):
+            t_center = (fidx + 0.5) / fps
+            map_x = np.empty((h, w), dtype=np.float32)
+            map_y = np.empty((h, w), dtype=np.float32)
+            for y in range(h):
+                t_row = t_center + (y / float(h - 1) - 0.5) * readout_sec
+                # Camera-to-world rotation at t_row: world_ray = R_y(theta_y(t_row)) * cam_ray
+                R_c2w = Rotation.from_rotvec([0.0, theta_y(t_row), 0.0]).as_matrix()
+                rx = R_c2w[0, 0] * xs + R_c2w[0, 1] * ys[y] + R_c2w[0, 2]
+                ry = R_c2w[1, 0] * xs + R_c2w[1, 1] * ys[y] + R_c2w[1, 2]
+                rz = R_c2w[2, 0] * xs + R_c2w[2, 1] * ys[y] + R_c2w[2, 2]
+                map_x[y] = (fx * (rx / rz) + wcx).astype(np.float32)
+                map_y[y] = (fx * (ry / rz) + wcy).astype(np.float32)
+            frame = cv2.remap(world_img, map_x, map_y, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            if fidx == 5:
+                before_waviness.append(_measure_pillar_waviness_px(frame))
+            proc.stdin.write(frame.tobytes())
+        proc.stdin.close()
+        assert proc.wait(timeout=20) == 0
+
+        # Write 500 Hz gyro CSV sidecar matching exact angular velocity omega_y(t)
+        gyro_csv = tmp_dir / "wobble_gyro_test.gyro.csv"
+        with open(gyro_csv, "w", newline="", encoding="utf-8") as f:
+            wr = csv.writer(f)
+            wr.writerow(["t", "gx", "gy", "gz"])
+            for k in range(400):
+                t = k * 0.002
+                wr.writerow([f"{t:.6f}", "0.0", f"{omega_y(t):.8f}", "0.0"])
+
+        out_vid = tmp_dir / "wobble_gyro_repaired.mp4"
+        res = repair_video(
+            src_vid,
+            output_path=out_vid,
+            options=VideoRepairOptions(readout_ms_override=readout_ms, engine_mode="auto", auto_crop=True),
+        )
+        assert "引擎 A" in res.engine_used
+
+        rep_frames = _read_video_frames_rgb(out_vid)
+        assert len(rep_frames) == n_frames
+        after_wave = _measure_pillar_waviness_px(rep_frames[5])
+        after_tilt = _measure_median_vertical_tilt_deg(rep_frames[5])
+        assert after_wave < before_waviness[0] * 0.15, (
+            f"Gyro 15Hz wobble failed to straighten! waviness {before_waviness[0]:.1f}px -> {after_wave:.1f}px"
+        )
+        assert abs(after_tilt) < 0.8, f"Gyro repaired tilt still too large: {after_tilt:.2f}°"
+        print(
+            f"[PASS 2] Engine A Gyro 3D SO(3) SLERP (Pan + 15Hz Wobble) | "
+            f"pillar waviness {before_waviness[0]:.1f}px -> {after_wave:.2f}px | residual tilt={after_tilt:+.2f}°"
+        )
+
+
+def test_3_visual_2pass_static_to_pan_and_10bit_log() -> None:
+    """Tests 2-Pass Global Safe Auto-Crop (frame 0 static, frames 4..13 fast pan) + 10-bit Log preservation."""
+    ffmpeg_exe = find_ffmpeg_executable()
+    assert ffmpeg_exe is not None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        w, h, fps, n_frames = 448, 288, 25.0, 14
+        readout_ms = 24.0
+        duty = readout_ms / (1000.0 / fps)  # 0.60
+
+        # Trajectory: frames 0..3 STATIC (v=0), frames 4..13 fast pan v = 22 px/frame!
+        def pos_x(t_frame: float) -> float:
+            if t_frame <= 3.0:
+                return 0.0
+            return 22.0 * (t_frame - 3.0)
+
+        src_vid = tmp_dir / "static_then_pan_log10.mp4"
+        cmd = [
+            ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", str(fps), "-i", "pipe:0",
+            "-c:v", "libx265", "-crf", "14", "-pix_fmt", "yuv420p10le",
+            "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc",
+            "-x265-params", "log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc",
+            "-tag:v", "hvc1", str(src_vid),
+        ]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        assert proc.stdin is not None
+        before_tilt_pan = 0.0
         for idx in range(n_frames):
-            fr = _render_vertical_scene(w, h, shift_x=idx * vx_per_frame, shear_per_row=slope)
+            def _shift(y: int, f_i=idx) -> float:
+                tau = duty * (y / float(h - 1) - 0.5)
+                return pos_x(f_i + tau)
+
+            fr = _render_vertical_scene(w, h, shift_x_fn=_shift)
+            if idx == 8:
+                before_tilt_pan = _measure_median_vertical_tilt_deg(fr)
             proc.stdin.write(fr.tobytes())
         proc.stdin.close()
         assert proc.wait(timeout=30) == 0
 
-        # Test Engine B (Visual Multi-Frame Optical Flow) without gyro
-        out_visual = tmp_dir / "repaired_visual.mp4"
-        res_vis = repair_video(
+        out_vid = tmp_dir / "static_then_pan_repaired.mp4"
+        res = repair_video(
             src_vid,
-            output_path=out_visual,
+            output_path=out_vid,
             options=VideoRepairOptions(
                 readout_ms_override=readout_ms,
-                engine_mode="visual_scanline",
+                engine_mode="visual_hybrid",
+                auto_crop=True,
                 backend="auto",
             ),
         )
-        assert out_visual.exists()
-        assert res_vis.frames_processed == n_frames
-        out_meta = probe_video(out_visual)
-        assert out_meta.bit_depth == 10, f"10-bit depth lost! got {out_meta.bit_depth}-bit"
-        assert "bt2020" in out_meta.color_primaries.lower(), f"Color primaries lost: {out_meta.color_primaries}"
-        assert "arib-std-b67" in out_meta.color_transfer.lower(), f"Transfer curve lost: {out_meta.color_transfer}"
+        assert res.frames_processed == n_frames
+        # Because Pass 1 scanned ALL frames, output width must be cropped narrower than original width
+        # EVEN THOUGH Frame 0 was completely static!
+        assert res.output_size[0] < w, f"2-Pass Global Auto-Crop missed later pan! out_w={res.output_size[0]} vs {w}"
 
-        # Test Engine A (Gyroscope Sidecar 3D Unwarp)
-        gyro_csv = tmp_dir / "synthetic_log10bit.gyro.csv"
-        # Angular yaw velocity matching vx_per_frame = 20 px/frame at focal length f ~ 0.98*w
-        omega_y = (vx_per_frame * fps) / (w * 0.98)
-        with open(gyro_csv, "w", newline="", encoding="utf-8") as f:
-            writer = csv.writer(f)
-            writer.writerow(["t", "gx", "gy", "gz"])
-            for k in range(100):
-                writer.writerow([f"{k * 0.01:.4f}", "0.0", f"{omega_y:.6f}", "0.0"])
+        out_meta = probe_video(out_vid)
+        assert out_meta.bit_depth == 10
+        assert "bt2020" in out_meta.color_primaries.lower()
+        assert "arib-std-b67" in out_meta.color_transfer.lower()
 
-        out_gyro = tmp_dir / "repaired_gyro.mp4"
-        res_gyro = repair_video(
-            src_vid,
-            output_path=out_gyro,
-            options=VideoRepairOptions(
-                readout_ms_override=readout_ms,
-                engine_mode="auto",  # Must auto-detect sidecar gyro and pick Engine A!
-                backend="auto",
-            ),
-        )
-        assert "引擎 A" in res_gyro.engine_used, f"Expected Auto-Route Engine A, got {res_gyro.engine_used}"
-        assert out_gyro.exists()
+        rep_frames = _read_video_frames_rgb(out_vid)
+        after_tilt_pan = _measure_median_vertical_tilt_deg(rep_frames[8])
+        assert abs(after_tilt_pan) < 1.2, f"Visual 2-pass residual tilt too high: {after_tilt_pan:.2f}°"
         print(
-            f"[PASS] Video 10-bit Log Pipeline | Engine B ({res_vis.resampler_backend}) & "
-            f"Engine A Auto-Gyro | Preserved: {out_meta.bit_depth}-bit {out_meta.color_primaries}/{out_meta.color_transfer}"
+            f"[PASS 3] Engine B 2-Pass Visual (Static->Pan) & 10-bit Log | "
+            f"pan tilt {before_tilt_pan:+.2f}° -> {after_tilt_pan:+.2f}° | "
+            f"global crop {w}x{h} -> {res.output_size[0]}x{res.output_size[1]} | 10-bit bt2020/HLG preserved"
         )
 
 
-def test_gui_smoke() -> None:
+def test_4_single_photo_keystone_immunity_curved_guides_and_exif() -> None:
+    solver = PhotoRollingShutterSolver()
+    w, h = 640, 480
+
+    # 4a: Normal upward-pitched wide-angle building (keystone +/- 7 deg, ZERO rolling shutter!)
+    ks_only_img = _render_vertical_scene(w, h, keystone_k=-math.tan(math.radians(7.0)))
+    warp_ks = solver.solve_single_geometric(ks_only_img)
+    assert warp_ks.max_displacement_px() < 2.0, (
+        f"False positive skew on normal wide-angle keystone photo! shift={warp_ks.max_displacement_px():.1f}px"
+    )
+
+    # 4b: Combined wide-angle keystone (-6 deg) + REAL +9.0 deg rolling shutter skew!
+    rs_slope = math.tan(math.radians(9.0))
+    cy = (h - 1) * 0.5
+    combo_img = _render_vertical_scene(
+        w, h,
+        shift_x_fn=lambda y: rs_slope * (y - cy),
+        keystone_k=-math.tan(math.radians(6.0)),
+    )
+    warp_combo = solver.solve_single_geometric(combo_img)
+    with ResamplerEngine(backend="auto") as eng:
+        repaired_combo = eng.remap(combo_img, warp_combo, crop_box=warp_combo.compute_safe_crop())
+    # Median vertical tilt (center of symmetric keystone) must drop from ~9° to < 1.0°!
+    after_combo_deg = _measure_median_vertical_tilt_deg(repaired_combo)
+    assert abs(after_combo_deg) < 1.2, f"Keystone+RS separation failed: after={after_combo_deg:.2f}°"
+
+    # 4c: Curved bent pole straightened via 2-segment interactive guide-line!
+    q_true = 0.00022
+    curved_img = _render_vertical_scene(
+        w, h, shift_x_fn=lambda y: 0.08 * (y - cy) + q_true * ((y - cy) ** 2 - (h ** 2) / 12.0)
+    )
+    # Two reference guide segments traced along top & bottom halves of central curved pole
+    def _pole_x(y: float) -> float:
+        return w * 0.40 + 0.08 * (y - cy) + q_true * ((y - cy) ** 2 - (h ** 2) / 12.0)
+
+    guides = [
+        (_pole_x(60), 60.0, _pole_x(210), 210.0),
+        (_pole_x(270), 270.0, _pole_x(420), 420.0),
+    ]
+    warp_curved = solver.solve_from_guide_lines(h, w, guides)
+    with ResamplerEngine(backend="auto") as eng:
+        repaired_curved = eng.remap(curved_img, warp_curved, crop_box=warp_curved.compute_safe_crop())
+    wave_before = _measure_pillar_waviness_px(curved_img)
+    wave_after = _measure_pillar_waviness_px(repaired_curved)
+    assert wave_after < wave_before * 0.2, f"Curved guide straighten failed: {wave_before:.1f} -> {wave_after:.1f}px"
+
+    # 4d: EXIF Orientation=6 + EXIF Model preservation
+    with tempfile.TemporaryDirectory() as tmp:
+        src_p = Path(tmp) / "portrait_rs.jpg"
+        skew_img = _render_vertical_scene(480, 640, shift_x_fn=lambda y: math.tan(math.radians(8.0)) * (y - 319.5))
+        # Store rotated 90 CCW with EXIF Orientation=6 (meaning viewer rotates 90 CW -> upright 480x640)
+        stored_landscape = np.rot90(skew_img, k=1)
+        pil_p = Image.fromarray(stored_landscape)
+        exif = pil_p.getexif()
+        exif[271] = "SONY"
+        exif[272] = "ILCE-7M4"
+        exif[274] = 6  # Rotate 90 CW
+        pil_p.save(src_p, format="JPEG", quality=98, exif=exif.tobytes())
+
+        res_p = repair_photo(src_p, options=PhotoRepairOptions(auto_crop=True))
+        out_arr = np.array(Image.open(res_p.output_path).convert("RGB"))
+        assert out_arr.shape[0] > out_arr.shape[1], "Portrait orientation must be preserved upright!"
+        tilt_out = _measure_median_vertical_tilt_deg(out_arr)
+        meta_out = probe_photo(res_p.output_path)
+        assert abs(tilt_out) < 1.0 and "ILCE-7M4" in meta_out.camera_model
+
+    print(
+        f"[PASS 4] Single Photo Upgrades | Keystone-only shift={warp_ks.max_displacement_px():.1f}px (0 false positive) | "
+        f"Keystone+9°RS -> {after_combo_deg:+.2f}° | Curved guide {wave_before:.1f}px -> {wave_after:.1f}px | "
+        f"EXIF Portrait=6 -> {tilt_out:+.2f}°"
+    )
+
+
+def test_5_three_frame_burst_and_dng14() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        w, h = 640, 480
+        readout_ms = 60.0
+        readout_sec = readout_ms / 1000.0
+        dt = 0.1  # 10 fps burst
+
+        # Accelerating camera pan: x(t) = 320*t + 900*t^2  (curved RS distortion!)
+        def x_pos(t: float) -> float:
+            return 320.0 * t + 900.0 * (t ** 2)
+
+        paths = []
+        for idx, t0 in enumerate((-dt, 0.0, +dt)):
+            img = _render_vertical_scene(
+                w, h, shift_x_fn=lambda y, tc=t0: x_pos(tc + (y / float(h - 1) - 0.5) * readout_sec)
+            )
+            p = tmp_dir / f"burst_seq_{idx:03d}.png"
+            Image.fromarray(img).save(p)
+            paths.append(p)
+
+        mid_before = _measure_median_vertical_tilt_deg(np.array(Image.open(paths[1])))
+        res = repair_photo(
+            paths[1],
+            options=PhotoRepairOptions(
+                readout_ms_override=readout_ms,
+                burst_neighbor_path=paths[2],
+                burst_delta_t_sec=dt,
+                burst_second_neighbor_path=paths[0],
+                burst_second_delta_t_sec=dt,
+                burst_mode="scanline_only",
+            ),
+        )
+        assert "3帧二阶连拍" in res.method_used
+        mid_after_arr = np.array(Image.open(res.output_path).convert("RGB"))
+        mid_after = _measure_median_vertical_tilt_deg(mid_after_arr)
+        assert abs(mid_after) < 0.8, f"3-frame burst residual tilt too high: {mid_after:.2f}°"
+
+        # Linear DNG 1.4 complete tag verification
+        dng_path = tmp_dir / "burst_linear16.dng"
+        write_linear_dng(dng_path, mid_after_arr.astype(np.uint16) * 257, camera_make="Sony", camera_model="ILCE-7M4")
+        raw = dng_path.read_bytes()
+        assert raw[:4] == b"II\x2a\x00"
+        for tag in (50706, 50719, 50720, 50721, 50829):  # DNGVersion, CropOrigin, CropSize, ColorMatrix1, ActiveArea
+            assert struct.pack("<H", tag) in raw[:2048], f"Missing DNG 1.4 tag {tag}"
+
+        print(
+            f"[PASS 5] 3-Frame Accelerating Burst ({mid_before:+.2f}° -> {mid_after:+.2f}°) & "
+            f"DNG 1.4 Linear RAW tags verified"
+        )
+
+
+def test_6_hidpi_gui_verification() -> None:
     from unjello.gui.app import UnJelloApp
 
     app = UnJelloApp()
     app.withdraw()
     app.update()
+    icon_w = app.icons["gpu"].width()
+    expected_icon = max(16, int(round(16 * app.dpi_scale)))
+    assert icon_w == expected_icon, f"Icon not DPI-scaled: got {icon_w}, expected {expected_icon}"
+    scale = app.dpi_scale
     app.destroy()
-    print("[PASS] Classic Windows Native GUI smoke test passed cleanly")
+    print(f"[PASS 6] Per-Monitor HiDPI GUI Verified | scale={scale:.2f}x | crisp icon={icon_w}x{icon_w}px")
+
+
+def test_7_antiring_vram_tiling_opencl_and_failover() -> None:
+    from unjello.resampler.gpu_gl import ModernGLResampler
+
+    # 7a: Anti-ringing check on razor-sharp 0 -> 1.0 step edge (verifies zero negative underflow / halo!)
+    h, w = 221, 333  # Intentionally odd non-multiple-of-4 dimensions to stress alignment=1!
+    step_img = np.zeros((h, w, 3), dtype=np.float32)
+    step_img[:, w // 2 :] = 1.0
+    warp_odd = WarpField.from_scanline_shear(h, w, shear_x_per_row=0.06)
+
+    with ResamplerEngine(backend="gpu_gl", kernel="antiring", antiring_strength=1.0) as ar_eng:
+        out_ar = ar_eng.remap(step_img, warp_odd)
+        assert float(np.min(out_ar)) >= -1e-5 and float(np.max(out_ar)) <= 1.0 + 1e-5, (
+            f"Anti-ringing failed! range=[{np.min(out_ar):.4f}, {np.max(out_ar):.4f}]"
+        )
+
+    # 7b: Adaptive GPU VRAM Tiling bit-exactness (uint8 & uint16 nu2) — ZERO seams!
+    rng = np.random.default_rng(42)
+    img_u16 = rng.integers(0, 65535, size=(401, 503, 3), dtype=np.uint16)
+    warp_t = WarpField.from_scanline_shear(401, 503, shear_x_per_row=0.05)
+    crop_t = warp_t.compute_safe_crop()
+
+    gl_res = ModernGLResampler(kernel="antiring")
+    try:
+        full_pass = gl_res.remap_native(img_u16, warp_t, crop_box=crop_t)
+        tiled_pass = gl_res.remap_native(img_u16, warp_t, crop_box=crop_t, force_tile_dim=160)
+        max_tile_diff = int(np.max(np.abs(full_pass.astype(np.int32) - tiled_pass.astype(np.int32))))
+        assert max_tile_diff == 0, f"GPU VRAM tiling introduced seam diff={max_tile_diff}!"
+        nu2_ok = gl_res.supports_nu2
+    finally:
+        gl_res.close()
+
+    # 7c: Cross-vendor OpenCL GPU backend + 4K speed check
+    img_4k_u16 = rng.integers(0, 65535, size=(2160, 3840, 3), dtype=np.uint16)
+    warp_4k = WarpField.from_scanline_shear(2160, 3840, shear_x_per_row=0.04)
+    crop_4k = warp_4k.compute_safe_crop()
+
+    with ResamplerEngine(backend="gpu_gl", kernel="antiring") as gl4k:
+        _ = gl4k.remap(img_4k_u16, warp_4k, crop_box=crop_4k)
+        t0 = time.perf_counter()
+        for _ in range(3):
+            _ = gl4k.remap(img_4k_u16, warp_4k, crop_box=crop_4k)
+        ms_gl_16 = (time.perf_counter() - t0) * 1000.0 / 3.0
+
+    with ResamplerEngine(backend="opencl") as ocl_eng:
+        out_ocl = ocl_eng.remap(img_u16, warp_t, crop_box=crop_t)
+        assert out_ocl.shape == full_pass.shape and out_ocl.dtype == np.uint16
+        ocl_desc = ocl_eng.backend_description
+
+    # 7d: Self-healing failover test (simulate mid-batch GPU driver crash / OOM -> seamless recovery!)
+    with ResamplerEngine(backend="auto") as resilient:
+        orig_backend = resilient.active_backend
+
+        def _boom(*_a, **_kw):
+            raise RuntimeError("Simulated GPU TDR / VRAM OOM")
+
+        assert resilient._impl is not None
+        resilient._impl.remap_native = _boom  # type: ignore
+        recovered = resilient.remap(img_u16, warp_t, crop_box=crop_t)
+        assert recovered.shape == full_pass.shape and recovered.dtype == np.uint16
+        assert len(resilient.failover_events) >= 1 and resilient.active_backend != orig_backend
+        failover_to = resilient.active_backend
+
+    print(
+        f"[PASS 7] Operators & Stability | Anti-ringing=[0.000,1.000] | Tiled 16-bit nu2({nu2_ok}) max_seam_diff={max_tile_diff} | "
+        f"4K 16-bit Log GPU={ms_gl_16:.1f}ms ({1000/ms_gl_16:.1f} FPS) | OpenCL={ocl_desc} | Failover {orig_backend}->{failover_to} OK"
+    )
+
+
+def test_8_scene_cut_and_nan_guard() -> None:
+    from unjello.solver.video_solver import VideoRollingShutterSolver
+
+    w, h = 384, 256
+    solver = VideoRollingShutterSolver(fps=25.0, readout_ms=24.0, mode="global_plus_local")
+    # Shot A: bright architectural scene panning right
+    shot_a0 = _render_vertical_scene(w, h, shift_x_fn=lambda y: 0.0)
+    shot_a1 = _render_vertical_scene(w, h, shift_x_fn=lambda y: 12.0)
+    # Shot B: dark inverted sudden hard cut!
+    shot_b = np.full((h, w, 3), (15, 18, 22), dtype=np.uint8)
+    shot_b[100:180, 120:260] = (90, 40, 30)
+
+    wf_cut = solver.solve_frame(shot_a0, shot_a1, shot_b)
+    assert wf_cut.is_cut_after, "Scene cut detector failed to detect hard shot change!"
+    assert wf_cut.max_displacement_px() < 30.0, f"Scene cut exploded displacement: {wf_cut.max_displacement_px():.1f}px"
+
+    # Inject NaN/Inf into a WarpField and verify sanitize() makes it completely safe
+    bad_dx = np.full((16, 16), np.nan, dtype=np.float32)
+    bad_dy = np.full((16, 16), np.inf, dtype=np.float32)
+    wf_bad = WarpField.from_compact_displacement(h, w, bad_dx, bad_dy, materialize_full=False).sanitize()
+    assert np.all(np.isfinite(wf_bad.compact_dx)) and np.all(np.isfinite(wf_bad.compact_dy))
+    print(f"[PASS 8] Scene-Cut & NaN Guard | hard cut detected cleanly (shift={wf_cut.max_displacement_px():.1f}px) | NaN/Inf sanitized")
 
 
 if __name__ == "__main__":
-    test_gpu_shader_float32_precision()
-    test_single_photo_unskew_and_exif()
-    test_burst_photo_and_linear_dng()
-    test_video_gyro_and_visual_log_preservation()
-    test_gui_smoke()
+    test_1_gpu_precision_and_4k_benchmark()
+    test_2_gyro_3d_slerp_pan_and_15hz_wobble()
+    test_3_visual_2pass_static_to_pan_and_10bit_log()
+    test_4_single_photo_keystone_immunity_curved_guides_and_exif()
+    test_5_three_frame_burst_and_dng14()
+    test_6_hidpi_gui_verification()
+    test_7_antiring_vram_tiling_opencl_and_failover()
+    test_8_scene_cut_and_nan_guard()
