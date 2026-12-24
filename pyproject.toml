@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "unjello"
-version = "0.3.0"
+version = "0.3.1"
 description = "Open-source GPU-accelerated lossless-color Rolling Shutter (果冻效应) repair tool for video and photography"
 readme = "README.md"
 license = { text = "MIT" }

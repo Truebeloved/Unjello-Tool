@@ -986,43 +986,115 @@ class UnJelloApp(tk.Tk):
 
     def _cmd_show_camera_db(self) -> None:
         win = tk.Toplevel(self)
-        win.title("内置相机传感器读出时间库 (Readout Time DB)")
-        win.geometry(f"{self._s(780)}x{self._s(460)}")
+        win.title(f"内置相机传感器读出时间库 — 共 {len(self.db.cameras)} 组机身 / {len(self.db.brands)} 个品牌")
+        win.geometry(f"{self._s(980)}x{self._s(540)}")
         win.configure(bg="#F0F0F0")
 
-        tv = ttk.Treeview(
-            win,
-            columns=("brand", "model", "gyro", "photo_e", "video_def"),
-            show="headings",
+        # Top classic filter bar (Brand dropdown + live keyword search)
+        top = ttk.Frame(win, padding=self._s(6))
+        top.pack(side=tk.TOP, fill=tk.X)
+
+        var_brand = tk.StringVar(value="全部")
+        var_query = tk.StringVar(value="")
+
+        ttk.Label(top, text="品牌筛选:").pack(side=tk.LEFT, padx=(0, self._s(4)))
+        cb_brand = ttk.Combobox(
+            top,
+            textvariable=var_brand,
+            values=("全部", *self.db.brands),
+            state="readonly",
+            width=14,
         )
-        tv.heading("brand", text="品牌")
-        tv.heading("model", text="机型")
-        tv.heading("gyro", text="内嵌陀螺仪")
-        tv.heading("photo_e", text="照片静音快门 (ms)")
-        tv.heading("video_def", text="视频默认读出 (ms)")
-        tv.column("brand", width=self._s(95))
-        tv.column("model", width=self._s(230))
-        tv.column("gyro", width=self._s(130))
-        tv.column("photo_e", width=self._s(140), anchor=tk.E)
-        tv.column("video_def", width=self._s(140), anchor=tk.E)
+        cb_brand.pack(side=tk.LEFT, padx=(0, self._s(12)))
 
-        sc = ttk.Scrollbar(win, orient=tk.VERTICAL, command=tv.yview)
+        ttk.Label(top, text="关键词搜索 (型号 / EXIF 代号):").pack(side=tk.LEFT, padx=(0, self._s(4)))
+        ent_q = ttk.Entry(top, textvariable=var_query, width=28)
+        ent_q.pack(side=tk.LEFT, padx=(0, self._s(8)))
+
+        lbl_count = ttk.Label(top, text="")
+        lbl_count.pack(side=tk.RIGHT)
+
+        # Main Treeview table
+        body = ttk.Frame(win, padding=(self._s(6), 0, self._s(6), 0))
+        body.pack(side=tk.TOP, fill=tk.BOTH, expand=True)
+
+        tv = ttk.Treeview(
+            body,
+            columns=("brand", "model", "sensor", "gyro", "photo_e", "video_modes"),
+            show="headings",
+            selectmode="browse",
+        )
+        tv.heading("brand", text="品牌", anchor=tk.W)
+        tv.heading("model", text="机身型号", anchor=tk.W)
+        tv.heading("sensor", text="传感器规格", anchor=tk.W)
+        tv.heading("gyro", text="内嵌陀螺仪", anchor=tk.W)
+        tv.heading("photo_e", text="照片静音(ms)", anchor=tk.E)
+        tv.heading("video_modes", text="视频各模式读出时间", anchor=tk.W)
+
+        tv.column("brand", width=self._s(88), stretch=False)
+        tv.column("model", width=self._s(210))
+        tv.column("sensor", width=self._s(155))
+        tv.column("gyro", width=self._s(110), stretch=False)
+        tv.column("photo_e", width=self._s(95), anchor=tk.E, stretch=False)
+        tv.column("video_modes", width=self._s(280))
+
+        sc = ttk.Scrollbar(body, orient=tk.VERTICAL, command=tv.yview)
         tv.configure(yscrollcommand=sc.set)
-        tv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(self._s(6), 0), pady=self._s(6))
-        sc.pack(side=tk.RIGHT, fill=tk.Y, padx=(0, self._s(6)), pady=self._s(6))
+        tv.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        sc.pack(side=tk.RIGHT, fill=tk.Y)
 
-        for c in self.db.cameras:
-            tv.insert(
-                "",
-                tk.END,
-                values=(
-                    c.brand,
-                    c.model,
-                    c.gyro_format if c.gyro_embedded else "无",
-                    f"{c.photo_silent_ms:.1f}",
-                    f"{c.video_modes.get('default', 18.0):.1f}",
-                ),
-            )
+        def _populate(*_args) -> None:
+            for item in tv.get_children():
+                tv.delete(item)
+            matches = self.db.search(query=var_query.get(), brand=var_brand.get())
+            for c in matches:
+                tv.insert(
+                    "",
+                    tk.END,
+                    iid=c.id,
+                    values=(
+                        c.brand,
+                        c.model,
+                        c.sensor or "-",
+                        c.gyro_format if c.gyro_embedded else "无",
+                        f"{c.photo_silent_ms:.1f}",
+                        c.video_modes_summary(),
+                    ),
+                )
+            lbl_count.configure(text=f"显示 {len(matches)} / {len(self.db.cameras)} 组档案")
+
+        # Bottom action bar: apply selected camera directly to readout override!
+        bot = ttk.Frame(win, padding=self._s(6))
+        bot.pack(side=tk.BOTTOM, fill=tk.X)
+        ttk.Label(
+            bot,
+            text="提示：可在 ~/.unjello/custom_cameras.json 添加自定义机身参数",
+        ).pack(side=tk.LEFT)
+
+        def _apply_selected(mode: str) -> None:
+            sel = tv.selection()
+            if not sel:
+                messagebox.showinfo("提示", "请先在列表中选中一款相机。", parent=win)
+                return
+            cam = self.db.get_by_id(sel[0])
+            if not cam:
+                return
+            ms = cam.photo_silent_ms if mode == "photo" else cam.video_modes.get("default", 18.0)
+            self.var_readout_override.set(f"{ms:.1f}")
+            self._log(f"[机身查表应用] {cam.display_name} ({'照片静音快门' if mode == 'photo' else '视频默认'}) -> {ms:.1f} ms")
+            win.destroy()
+
+        ttk.Button(bot, text="应用选中机身【照片静音快门】", command=lambda: _apply_selected("photo")).pack(
+            side=tk.RIGHT, padx=self._s(4)
+        )
+        ttk.Button(bot, text="应用选中机身【视频读出时间】", command=lambda: _apply_selected("video")).pack(
+            side=tk.RIGHT, padx=self._s(4)
+        )
+
+        cb_brand.bind("<<ComboboxSelected>>", _populate)
+        var_query.trace_add("write", _populate)
+        _populate()
+        ent_q.focus_set()
 
     def _cmd_about(self) -> None:
         messagebox.showinfo(

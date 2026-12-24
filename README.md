@@ -70,14 +70,15 @@ python -m unjello
 # 查看本机 GPU 与自动选定的加速引擎（CUDA / Intel Arc / DirectML / QSV / NVDEC）
 python -m unjello hwinfo
 
-# 查看内置相机传感器读出时间数据库
-python -m unjello cameras
+# 查看内置相机传感器读出时间数据库（111 组机身档案 / 24 个品牌，支持按品牌与型号搜索）
+python -m unjello cameras --brand Sony
+python -m unjello cameras --search R5
 
-# 检测视频或照片元数据（格式、Log 曲线、是否含陀螺仪、匹配的传感器读出时间）
+# 检测视频或照片元数据（格式、Log 曲线、是否含陀螺仪、Sony XAVC XML 与匹配的读出时间）
 python -m unjello probe path/to/clip.mp4
 
-# 自动修复视频（自动选择 陀螺仪 或 多帧视觉引擎，保持原格式与色彩元数据）
-python -m unjello repair path/to/clip.mp4 -o path/to/clip_unjello.mp4
+# 自动修复视频（可按需通过 --camera 手动指定机身，或用 ~/.unjello/custom_cameras.json 扩展自定义机身）
+python -m unjello repair path/to/clip.mp4 -o path/to/clip_unjello.mp4 --camera "Sony FX3"
 
 # 修复单张照片或连拍文件夹（自动识别连拍序列）
 python -m unjello repair path/to/photo.jpg -o path/to/photo_unjello.jpg

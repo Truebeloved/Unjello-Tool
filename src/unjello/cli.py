@@ -23,15 +23,16 @@ def _cmd_hwinfo() -> int:
     return 0
 
 
-def _cmd_cameras() -> int:
+def _cmd_cameras(brand: str = "", search: str = "") -> int:
     db = CameraDatabase()
-    print(f"=== 内置传感器读出时间库 ({len(db.cameras)} 款机型) ===")
-    print(f"{'品牌':<12} {'机型':<28} {'内嵌陀螺仪':<14} {'静音照片(ms)':>12} {'默认视频(ms)':>12}")
-    print("-" * 84)
-    for c in db.cameras:
+    items = db.search(query=search, brand=brand)
+    print(f"=== 内置相机传感器读出时间库 (共 {len(db.cameras)} 条机身档案 / {len(db.brands)} 个品牌 | 当前匹配 {len(items)} 条) ===")
+    print(f"{'品牌':<12} {'机型':<30} {'陀螺仪':<14} {'静音照片':>8}  {'视频模式读出时间 (ms)'}")
+    print("-" * 108)
+    for c in items:
         gyro = c.gyro_format if c.gyro_embedded else "无"
         print(
-            f"{c.brand:<12} {c.model:<28} {gyro:<14} {c.photo_silent_ms:>12.1f} {c.video_modes.get('default', 18.0):>12.1f}"
+            f"{c.brand:<12} {c.model:<30} {gyro:<14} {c.photo_silent_ms:>7.1f}  {c.video_modes_summary()}"
         )
     return 0
 
@@ -73,12 +74,26 @@ def _cmd_repair(args: argparse.Namespace) -> int:
 
     out = Path(args.output) if args.output else None
     mtype = classify_media_type(src)
+    db = CameraDatabase()
+
+    # Allow `--camera "Sony FX3"` override when transcoded footage lost camera metadata
+    readout_override = args.readout_ms
+    if readout_override is None and getattr(args, "camera", None):
+        if mtype == "video":
+            vm_tmp = probe_video(src, db=db)
+            ms_c, src_c = db.get_video_readout_ms(args.camera, vm_tmp.width, vm_tmp.height, vm_tmp.fps)
+            readout_override = ms_c
+            print(f"[机身覆盖] 匹配 {src_c} -> readout={ms_c:.1f} ms")
+        elif mtype in ("photo", "raw_photo"):
+            ms_c, src_c = db.get_photo_readout_ms(args.camera, silent_shutter=True)
+            readout_override = ms_c
+            print(f"[机身覆盖] 匹配 {src_c} -> readout={ms_c:.1f} ms")
 
     if mtype == "video":
         opts = VideoRepairOptions(
             auto_crop=not args.no_crop,
             keep_aspect=args.keep_aspect,
-            readout_ms_override=args.readout_ms,
+            readout_ms_override=readout_override,
             engine_mode=args.engine,
             backend=args.backend,
             kernel=args.kernel,
@@ -103,7 +118,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
         opts_p = PhotoRepairOptions(
             auto_crop=not args.no_crop,
             keep_aspect=args.keep_aspect,
-            readout_ms_override=args.readout_ms,
+            readout_ms_override=readout_override,
             backend=args.backend,
             kernel=args.kernel,
             burst_neighbor_path=Path(args.burst_neighbor) if args.burst_neighbor else None,
@@ -129,7 +144,9 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sub.add_parser("gui", help="启动经典 Windows 原生桌面界面")
     sub.add_parser("hwinfo", help="探测本机 GPU (CUDA / Intel Arc / DirectML / FFmpeg)")
-    sub.add_parser("cameras", help="列出内置相机传感器读出时间数据库")
+    p_cam = sub.add_parser("cameras", help="查询内置相机传感器读出时间数据库 (支持按品牌/型号搜索)")
+    p_cam.add_argument("--brand", default="", help="按品牌筛选 (如 Sony / Canon / Nikon / DJI / Apple)")
+    p_cam.add_argument("--search", default="", help="按机型或代号关键词搜索 (如 FX3 / R5 / ILCE-7M4)")
 
     p_probe = sub.add_parser("probe", help="探测单个视频或照片的元数据、Log 曲线与陀螺仪轨")
     p_probe.add_argument("input", help="输入视频或照片路径")
@@ -147,6 +164,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_rep.add_argument("--engine", choices=("auto", "gyro", "visual_hybrid", "visual_scanline"), default="auto", help="视频求解引擎")
     p_rep.add_argument("--codec", choices=("same", "prores_hq", "h265_10bit", "h264"), default="same", help="视频无损母版封装")
     p_rep.add_argument("--readout-ms", type=float, default=None, help="手动覆盖传感器读出时间 (毫秒)")
+    p_rep.add_argument("--camera", default=None, help="手动指定相机型号以查表获取读出时间 (如 'Sony FX3' / 'Canon R5')")
     p_rep.add_argument("--gyro", default=None, help="指定伴随陀螺仪文件 (.csv / .gcsv / .json)")
     p_rep.add_argument("--burst-neighbor", default=None, help="指定相邻连拍参考照片路径")
     p_rep.add_argument("--no-crop", action="store_true", help="禁用自动安全裁切")
@@ -161,7 +179,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.command == "hwinfo":
         return _cmd_hwinfo()
     if args.command == "cameras":
-        return _cmd_cameras()
+        return _cmd_cameras(brand=args.brand, search=args.search)
     if args.command == "probe":
         return _cmd_probe(Path(args.input))
     if args.command == "repair":

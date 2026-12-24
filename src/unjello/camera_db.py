@@ -1,11 +1,17 @@
-"""Camera Sensor Readout Time database lookup engine."""
+"""Camera Sensor Readout Time database lookup engine with fuzzy matching & user custom DB support."""
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
+
+
+def _norm_token(text: str) -> str:
+    """Normalize camera identifiers by lowercasing and collapsing spaces/hyphens/underscores."""
+    return re.sub(r"[\s\-_/]+", "", (text or "").strip().lower())
 
 
 @dataclass
@@ -19,14 +25,24 @@ class CameraProfile:
     photo_silent_ms: float
     photo_mechanical_ms: float
     video_modes: Dict[str, float]
+    sensor: str = ""
+
+    @property
+    def display_name(self) -> str:
+        return f"{self.brand} {self.model}"
+
+    def video_modes_summary(self) -> str:
+        parts = [f"{k}:{v:.1f}ms" for k, v in self.video_modes.items() if k != "default"]
+        if not parts:
+            parts = [f"默认:{self.video_modes.get('default', 18.0):.1f}ms"]
+        return " | ".join(parts)
 
 
 class CameraDatabase:
-    """Loads `data/camera_readout_db.json` and resolves sensor readout time (ms)."""
+    """Loads `data/camera_readout_db.json` + optional user `custom_cameras.json` overlays."""
 
-    def __init__(self, db_path: Optional[Path] = None) -> None:
+    def __init__(self, db_path: Optional[Path] = None, custom_db_path: Optional[Path] = None) -> None:
         if db_path is None:
-            # Resolve relative to repository root or package location
             candidates = [
                 Path(__file__).resolve().parents[2] / "data" / "camera_readout_db.json",
                 Path.cwd() / "data" / "camera_readout_db.json",
@@ -42,17 +58,35 @@ class CameraDatabase:
             "photo_mechanical_default_ms": 4.0,
         }
         self.cameras: List[CameraProfile] = []
-        if db_path and db_path.exists():
-            self._load(db_path)
+        self._by_id: Dict[str, CameraProfile] = {}
 
-    def _load(self, path: Path) -> None:
+        if db_path and db_path.exists():
+            self._load_file(db_path)
+
+        # Auto-merge user custom camera profiles (project data/ or ~/.unjello/custom_cameras.json)
+        custom_candidates = []
+        if custom_db_path is not None:
+            custom_candidates.append(custom_db_path)
+        if db_path is not None:
+            custom_candidates.append(db_path.parent / "custom_cameras.json")
+        custom_candidates.append(Path.home() / ".unjello" / "custom_cameras.json")
+
+        for cp in custom_candidates:
+            if cp.exists() and cp.is_file():
+                try:
+                    self._load_file(cp)
+                except Exception:
+                    pass
+
+    def _load_file(self, path: Path) -> None:
         raw = json.loads(path.read_text(encoding="utf-8"))
         self.defaults.update(raw.get("defaults", {}))
-        self.cameras = [
-            CameraProfile(
-                id=item["id"],
-                brand=item["brand"],
-                model=item["model"],
+        for item in raw.get("cameras", []):
+            prof = CameraProfile(
+                id=str(item["id"]),
+                brand=str(item["brand"]),
+                model=str(item["model"]),
+                sensor=str(item.get("sensor", "")),
                 aliases=list(item.get("aliases", [])),
                 gyro_embedded=bool(item.get("gyro_embedded", False)),
                 gyro_format=str(item.get("gyro_format", "None")),
@@ -62,33 +96,80 @@ class CameraDatabase:
                 ),
                 video_modes={k: float(v) for k, v in item.get("video_modes", {}).items()},
             )
-            for item in raw.get("cameras", [])
-        ]
+            if prof.id in self._by_id:
+                idx = next(i for i, c in enumerate(self.cameras) if c.id == prof.id)
+                self.cameras[idx] = prof
+            else:
+                self.cameras.append(prof)
+            self._by_id[prof.id] = prof
+
+    @property
+    def brands(self) -> List[str]:
+        return sorted({c.brand for c in self.cameras})
+
+    def search(self, query: str = "", brand: str = "") -> List[CameraProfile]:
+        """Filter cameras by brand and/or free-text query across model, aliases, sensor, gyro."""
+        q = (query or "").strip().lower()
+        q_norm = _norm_token(query)
+        b = (brand or "").strip().lower()
+        out: List[CameraProfile] = []
+        for c in self.cameras:
+            if b and b != "全部" and c.brand.lower() != b:
+                continue
+            if not q:
+                out.append(c)
+                continue
+            hay = " ".join([c.brand, c.model, c.sensor, c.gyro_format, *c.aliases]).lower()
+            hay_norm = _norm_token(hay)
+            if q in hay or (q_norm and q_norm in hay_norm):
+                out.append(c)
+        return out
+
+    def get_by_id(self, cam_id: str) -> Optional[CameraProfile]:
+        return self._by_id.get(cam_id)
 
     def match_camera(self, model_text: Optional[str]) -> Optional[CameraProfile]:
-        """Fuzzy match EXIF/container camera model string against known aliases."""
+        """Robust normalized match against EXIF/QuickTime/XAVC/container camera identifiers.
+
+        Prefers exact normalized alias match first, then longest boundary-safe substring match
+        so short codes like 'R5' never collide falsely with 'R50' or 'R5 Mark II'!
+        """
         if not model_text:
             return None
-        needle = model_text.strip().lower()
-        if not needle:
+        raw_needle = model_text.strip().lower()
+        norm_needle = _norm_token(model_text)
+        if not norm_needle:
             return None
 
-        # Exact alias / model match first
+        # Pass 1: Exact normalized match
         for cam in self.cameras:
-            tokens = [cam.model.lower(), cam.id.lower(), *[a.lower() for a in cam.aliases]]
-            if needle in tokens:
-                return cam
-
-        # Substring match (prefer longest alias match to avoid 'A7' matching 'A7S3' wrongly)
-        best: Optional[CameraProfile] = None
-        best_len = 0
-        for cam in self.cameras:
-            tokens = [cam.model.lower(), *[a.lower() for a in cam.aliases]]
+            tokens = [cam.id, cam.model, f"{cam.brand} {cam.model}", *cam.aliases]
             for tok in tokens:
-                if len(tok) >= 3 and (tok in needle or needle in tok):
-                    if len(tok) > best_len:
+                if _norm_token(tok) == norm_needle:
+                    return cam
+
+        # Pass 2: Longest token match (respecting alphanumeric token boundaries when possible!)
+        best: Optional[CameraProfile] = None
+        best_score = (0, 0)  # (boundary_match_flag, normalized_token_length)
+        for cam in self.cameras:
+            tokens = [cam.model, f"{cam.brand} {cam.model}", *cam.aliases]
+            for tok in tokens:
+                t_raw = tok.strip().lower()
+                t_norm = _norm_token(tok)
+                if len(t_norm) < 2:
+                    continue
+                # Word-boundary regex match on raw text (prevents 'r5' matching 'r50' or 'a7' matching 'a7s3')
+                pattern = r"(?<![a-z0-9])" + re.escape(t_raw) + r"(?![a-z0-9])"
+                if re.search(pattern, raw_needle):
+                    score = (2, len(t_norm))
+                    if score > best_score:
                         best = cam
-                        best_len = len(tok)
+                        best_score = score
+                elif len(t_norm) >= 4 and (t_norm in norm_needle or norm_needle in t_norm):
+                    score = (1, len(t_norm))
+                    if score > best_score:
+                        best = cam
+                        best_score = score
         return best
 
     def get_video_readout_ms(
@@ -98,27 +179,42 @@ class CameraDatabase:
         height: int = 0,
         fps: float = 0.0,
     ) -> tuple[float, str]:
-        """Return (readout_ms, source_description)."""
+        """Resolve exact readout_ms using camera model + resolution (12K/8K/6K/5.3K/4K/1080p) + FPS."""
         cam = self.match_camera(model_text)
         if cam is None:
             return self.defaults["video_default_ms"], "默认通用传感器估算"
 
         modes = cam.video_modes
-        if width >= 7000 and "8k" in modes:
-            return modes["8k"], f"{cam.brand} {cam.model} (8K)"
-        if width >= 5500 and "6k" in modes:
-            return modes["6k"], f"{cam.brand} {cam.model} (6K)"
-        if fps >= 100 and "4k_120p" in modes:
-            return modes["4k_120p"], f"{cam.brand} {cam.model} (4K 120p)"
-        if width >= 3600:
+        long_edge = max(int(width), int(height))
+
+        if long_edge >= 11000 and "12k" in modes:
+            return modes["12k"], f"{cam.display_name} (12K)"
+        if long_edge >= 7000 and "8k" in modes:
+            return modes["8k"], f"{cam.display_name} (8K)"
+        if long_edge >= 5800 and "6k" in modes:
+            return modes["6k"], f"{cam.display_name} (6K)"
+        if long_edge >= 5000:
+            for key in ("5.7k", "5.3k", "5.1k", "5k", "6k"):
+                if key in modes:
+                    return modes[key], f"{cam.display_name} ({key.upper()})"
+        if long_edge >= 3500:
+            if fps >= 95 and "4k_120p" in modes:
+                return modes["4k_120p"], f"{cam.display_name} (4K 120p)"
+            if 48 <= fps < 95 and "4k_60p" in modes:
+                return modes["4k_60p"], f"{cam.display_name} (4K 60p)"
             for key in ("4k_ff", "4k", "4k_apsc"):
                 if key in modes:
-                    return modes[key], f"{cam.brand} {cam.model} ({key})"
-        if height <= 1100 and "1080p" in modes:
-            return modes["1080p"], f"{cam.brand} {cam.model} (1080p)"
+                    return modes[key], f"{cam.display_name} ({key})"
+        if 2400 <= long_edge < 3500 and "2.7k" in modes:
+            return modes["2.7k"], f"{cam.display_name} (2.7K)"
+        if 0 < long_edge <= 2100:
+            if fps >= 95 and "1080p_120p" in modes:
+                return modes["1080p_120p"], f"{cam.display_name} (1080p 120p)"
+            if "1080p" in modes:
+                return modes["1080p"], f"{cam.display_name} (1080p)"
 
         val = modes.get("default", self.defaults["video_default_ms"])
-        return val, f"{cam.brand} {cam.model} (默认视频模式)"
+        return val, f"{cam.display_name} (默认视频模式)"
 
     def get_photo_readout_ms(
         self,
@@ -132,5 +228,5 @@ class CameraDatabase:
             return self.defaults[key], mode
 
         if silent_shutter:
-            return cam.photo_silent_ms, f"{cam.brand} {cam.model} (电子静音快门)"
-        return cam.photo_mechanical_ms, f"{cam.brand} {cam.model} (机械快门)"
+            return cam.photo_silent_ms, f"{cam.display_name} (电子静音快门)"
+        return cam.photo_mechanical_ms, f"{cam.display_name} (机械快门)"

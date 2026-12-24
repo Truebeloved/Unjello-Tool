@@ -112,6 +112,74 @@ def _detect_sidecar_gyro(video_path: Path) -> Optional[Path]:
     return None
 
 
+def _parse_sony_xavc_xml_sidecar(video_path: Path) -> Dict[str, str]:
+    """Parse Sony XAVC companion XML sidecar (e.g. C0001M01.XML next to C0001.MP4)."""
+    info: Dict[str, str] = {}
+    candidates = [
+        video_path.with_name(f"{video_path.stem}M01.XML"),
+        video_path.with_name(f"{video_path.stem}M01.xml"),
+        video_path.with_suffix(".XML"),
+        video_path.with_suffix(".xml"),
+    ]
+    for xml_p in candidates:
+        if not xml_p.exists() or not xml_p.is_file():
+            continue
+        try:
+            text = xml_p.read_text(encoding="utf-8", errors="ignore")
+            m_dev = re.search(r'modelName\s*=\s*"([^"]+)"', text)
+            if m_dev:
+                info["model"] = m_dev.group(1).strip()
+            m_mfg = re.search(r'manufacturer\s*=\s*"([^"]+)"', text)
+            if m_mfg:
+                info["make"] = m_mfg.group(1).strip()
+            m_gamma = re.search(r'name\s*=\s*"CaptureGammaEquation"\s+value\s*=\s*"([^"]+)"', text)
+            if m_gamma:
+                info["gamma"] = m_gamma.group(1).strip()
+            m_prim = re.search(r'name\s*=\s*"CaptureColorPrimaries"\s+value\s*=\s*"([^"]+)"', text)
+            if m_prim:
+                info["primaries"] = m_prim.group(1).strip()
+            if info:
+                return info
+        except Exception:
+            continue
+    return info
+
+
+def _scan_container_camera_model(video_path: Path) -> str:
+    """Scan MP4/MOV/MXF header & tail metadata atoms for embedded camera model identifiers."""
+    patterns = [
+        rb'modelName="([A-Za-z0-9\-\s_]{3,40})"',
+        rb"\b(ILCE-[A-Za-z0-9]{2,8}|ILME-[A-Za-z0-9]{2,8}|PXW-FX\d+[A-Z]?|ZV-E\d+(?:M\d)?)\b",
+        rb"\b(HERO\d{1,2}\s+Black)\b",
+        rb"\b(Canon\s+EOS\s+[A-Za-z0-9\s]{1,18}|EOS\s+R\d+[A-Za-z0-9\s]{0,10}|EOS\s+C\d{2,3})\b",
+        rb"\b(NIKON\s+Z\s*[0-9f_]{1,6})\b",
+        rb"\b(DC-(?:S5M2X?|S1H?|S9|GH[567]M?\d?|G9M2|BS1H|BGH1))\b",
+        rb"\b(FUJIFILM\s+X-[A-Za-z0-9]{2,6}|GFX100[A-Za-z0-9\s]{0,6})\b",
+        rb"\b(Blackmagic\s+(?:Pocket\s+Cinema\s+Camera|Cinema\s+Camera|PYXIS|URSA)[^\\x00]{0,24})",
+        rb"\b(DJI\s*(?:Osmo\s*Pocket\s*\d|OsmoPocket\d|Osmo\s*Action\s*\d(?:\s*Pro)?|Mavic\s*\d(?:\s*Pro)?|Mini\s*\d\s*Pro|Air\s*\dS?|Avata\s*\d?))\b",
+        rb"\b(Insta360\s+(?:Ace\s+Pro\s*2?|X[345]|GO\s*3S?))\b",
+        rb"\b(iPhone\s+\d{2}\s+Pro(?:\s+Max)?)\b",
+    ]
+    try:
+        size = video_path.stat().st_size
+        chunks: List[bytes] = []
+        with open(video_path, "rb") as f:
+            chunks.append(f.read(min(size, 512 * 1024)))
+            if size > 1024 * 1024:
+                f.seek(max(0, size - 512 * 1024))
+                chunks.append(f.read(512 * 1024))
+        blob = b"".join(chunks)
+        for pat in patterns:
+            m = re.search(pat, blob)
+            if m:
+                found = m.group(1).decode("utf-8", errors="ignore").strip(" \x00\r\n")
+                if len(found) >= 3:
+                    return found
+    except Exception:
+        pass
+    return ""
+
+
 def _scan_container_gyro_tags(video_path: Path) -> Tuple[bool, str]:
     """Scan container header/tail bytes for well-known embedded IMU telemetry FourCC tags."""
     markers = [
@@ -206,15 +274,19 @@ def probe_video(path: Path, db: Optional[CameraDatabase] = None) -> VideoMetadat
         if m_dur:
             meta.duration_sec = int(m_dur.group(1)) * 3600 + int(m_dur.group(2)) * 60 + float(m_dur.group(3))
 
-        # Camera / encoder / model metadata lines
+        # Camera / encoder / model metadata lines (QuickTime, XAVC, GoPro, DJI, Canon, Nikon, Apple)
         for pattern in [
-            r"(?im)^\s*(?:com\.apple\.quicktime\.model|model|camera_model|DeviceModelName)\s*:\s*(.+)$",
-            r"(?im)^\s*(?:make|manufacturer)\s*:\s*(.+)$",
+            r"(?im)^\s*(?:com\.apple\.quicktime\.model|model|camera_model|DeviceModelName|ModelName|com\.panasonic\.model)\s*:\s*(.+)$",
+            r"(?im)^\s*(?:com\.apple\.quicktime\.make|make|manufacturer)\s*:\s*(.+)$",
+            r"(?im)^\s*(?:encoder|firmware|comment|handler_name)\s*:\s*(.+)$",
         ]:
             m_cam = re.search(pattern, info)
             if m_cam:
                 val = m_cam.group(1).strip()
-                if val and val not in meta.camera_model:
+                if val and val.lower() not in ("lavf", "videohandler", "core media video") and val not in meta.camera_model:
+                    # Only append encoder/handler when it matches a real camera brand/alias
+                    if "encoder" in pattern and db.match_camera(val) is None:
+                        continue
                     meta.camera_model = f"{meta.camera_model} {val}".strip()
 
         # Video stream line
@@ -295,6 +367,22 @@ def probe_video(path: Path, db: Optional[CameraDatabase] = None) -> VideoMetadat
         if found:
             meta.has_gyro = True
             meta.gyro_source = label
+
+    # Sony XAVC companion XML sidecar (`C0001M01.XML`) & container binary camera model fallback
+    xml_info = _parse_sony_xavc_xml_sidecar(path)
+    if xml_info.get("model") and db.match_camera(meta.camera_model) is None:
+        meta.camera_model = f"{xml_info.get('make', '')} {xml_info['model']}".strip()
+    if xml_info.get("gamma") and "rec.709" in meta.log_profile.lower():
+        g_low = xml_info["gamma"].lower()
+        if "s-log3" in g_low or "slog3" in g_low:
+            meta.log_profile = f"Sony S-Log3 ({xml_info['gamma']})"
+        elif "s-log2" in g_low or "slog2" in g_low:
+            meta.log_profile = f"Sony S-Log2 ({xml_info['gamma']})"
+
+    if db.match_camera(meta.camera_model) is None:
+        scanned_model = _scan_container_camera_model(path)
+        if scanned_model:
+            meta.camera_model = scanned_model
 
     meta.readout_ms, meta.readout_source = db.get_video_readout_ms(
         meta.camera_model, width=meta.width, height=meta.height, fps=meta.fps
