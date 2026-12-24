@@ -1,0 +1,4 @@
+# NVIDIA RTX / CUDA acceleration (e.g. RTX 3060 12GB)
+-r requirements.txt
+onnxruntime-gpu>=1.18
+rawpy>=0.19

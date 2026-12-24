@@ -1,0 +1,356 @@
+{
+  "schema_version": "1.0",
+  "description": "Measured camera sensor rolling shutter readout times (milliseconds) for UnJello physics & visual solvers. Community PRs welcome.",
+  "defaults": {
+    "video_default_ms": 18.0,
+    "photo_silent_default_ms": 30.0,
+    "photo_mechanical_default_ms": 4.0
+  },
+  "cameras": [
+    {
+      "id": "sony_a7m4",
+      "brand": "Sony",
+      "model": "Alpha 7 IV",
+      "aliases": ["ILCE-7M4", "SONY ILCE-7M4", "A7IV", "A7M4"],
+      "gyro_embedded": true,
+      "gyro_format": "Sony RTMD",
+      "photo_silent_ms": 66.5,
+      "photo_mechanical_ms": 4.2,
+      "video_modes": {
+        "4k_ff": 26.8,
+        "4k_apsc": 12.9,
+        "1080p": 14.5,
+        "default": 26.8
+      }
+    },
+    {
+      "id": "sony_a7s3",
+      "brand": "Sony",
+      "model": "Alpha 7S III",
+      "aliases": ["ILCE-7SM3", "SONY ILCE-7SM3", "A7S3", "A7SIII"],
+      "gyro_embedded": true,
+      "gyro_format": "Sony RTMD",
+      "photo_silent_ms": 14.3,
+      "photo_mechanical_ms": 3.8,
+      "video_modes": {
+        "4k_ff": 8.7,
+        "4k_120p": 4.4,
+        "1080p": 8.5,
+        "default": 8.7
+      }
+    },
+    {
+      "id": "sony_fx3",
+      "brand": "Sony",
+      "model": "FX3",
+      "aliases": ["ILME-FX3", "SONY ILME-FX3", "FX3"],
+      "gyro_embedded": true,
+      "gyro_format": "Sony RTMD",
+      "photo_silent_ms": 14.3,
+      "photo_mechanical_ms": 3.8,
+      "video_modes": {
+        "4k_ff": 8.7,
+        "4k_120p": 4.4,
+        "1080p": 8.5,
+        "default": 8.7
+      }
+    },
+    {
+      "id": "sony_fx30",
+      "brand": "Sony",
+      "model": "FX30",
+      "aliases": ["ILME-FX30", "SONY ILME-FX30", "FX30"],
+      "gyro_embedded": true,
+      "gyro_format": "Sony RTMD",
+      "photo_silent_ms": 32.0,
+      "photo_mechanical_ms": 4.0,
+      "video_modes": {
+        "4k_apsc": 15.8,
+        "4k_120p": 7.8,
+        "1080p": 14.0,
+        "default": 15.8
+      }
+    },
+    {
+      "id": "sony_a7c2",
+      "brand": "Sony",
+      "model": "Alpha 7C II",
+      "aliases": ["ILCE-7CM2", "SONY ILCE-7CM2", "A7C2", "A7CII"],
+      "gyro_embedded": true,
+      "gyro_format": "Sony RTMD",
+      "photo_silent_ms": 66.5,
+      "photo_mechanical_ms": 4.2,
+      "video_modes": {
+        "4k_ff": 26.8,
+        "4k_apsc": 12.9,
+        "default": 26.8
+      }
+    },
+    {
+      "id": "sony_zve1",
+      "brand": "Sony",
+      "model": "ZV-E1",
+      "aliases": ["ZV-E1", "SONY ZV-E1"],
+      "gyro_embedded": true,
+      "gyro_format": "Sony RTMD",
+      "photo_silent_ms": 14.3,
+      "photo_mechanical_ms": 14.3,
+      "video_modes": {
+        "4k_ff": 8.7,
+        "default": 8.7
+      }
+    },
+    {
+      "id": "sony_a7r5",
+      "brand": "Sony",
+      "model": "Alpha 7R V",
+      "aliases": ["ILCE-7RM5", "SONY ILCE-7RM5", "A7R5", "A7RV"],
+      "gyro_embedded": true,
+      "gyro_format": "Sony RTMD",
+      "photo_silent_ms": 99.0,
+      "photo_mechanical_ms": 4.0,
+      "video_modes": {
+        "8k": 32.0,
+        "4k_ff": 25.0,
+        "4k_apsc": 14.8,
+        "default": 25.0
+      }
+    },
+    {
+      "id": "sony_a1",
+      "brand": "Sony",
+      "model": "Alpha 1",
+      "aliases": ["ILCE-1", "SONY ILCE-1", "A1"],
+      "gyro_embedded": true,
+      "gyro_format": "Sony RTMD",
+      "photo_silent_ms": 4.0,
+      "photo_mechanical_ms": 2.7,
+      "video_modes": {
+        "8k": 16.5,
+        "4k_ff": 14.5,
+        "default": 14.5
+      }
+    },
+    {
+      "id": "sony_a9m3",
+      "brand": "Sony",
+      "model": "Alpha 9 III (Global Shutter)",
+      "aliases": ["ILCE-9M3", "SONY ILCE-9M3", "A9III", "A9M3"],
+      "gyro_embedded": true,
+      "gyro_format": "Sony RTMD",
+      "photo_silent_ms": 0.0,
+      "photo_mechanical_ms": 0.0,
+      "video_modes": {
+        "default": 0.0
+      }
+    },
+    {
+      "id": "canon_r5",
+      "brand": "Canon",
+      "model": "EOS R5",
+      "aliases": ["Canon EOS R5", "EOS R5"],
+      "gyro_embedded": false,
+      "gyro_format": "None",
+      "photo_silent_ms": 16.3,
+      "photo_mechanical_ms": 3.7,
+      "video_modes": {
+        "8k": 15.5,
+        "4k_hq": 29.8,
+        "4k_ff": 15.5,
+        "default": 15.5
+      }
+    },
+    {
+      "id": "canon_r5m2",
+      "brand": "Canon",
+      "model": "EOS R5 Mark II",
+      "aliases": ["Canon EOS R5m2", "Canon EOS R5 Mark II", "EOS R5 Mark II"],
+      "gyro_embedded": false,
+      "gyro_format": "None",
+      "photo_silent_ms": 6.3,
+      "photo_mechanical_ms": 3.6,
+      "video_modes": {
+        "8k": 6.3,
+        "4k_ff": 6.3,
+        "default": 6.3
+      }
+    },
+    {
+      "id": "canon_r6m2",
+      "brand": "Canon",
+      "model": "EOS R6 Mark II",
+      "aliases": ["Canon EOS R6m2", "Canon EOS R6 Mark II", "EOS R6 Mark II"],
+      "gyro_embedded": false,
+      "gyro_format": "None",
+      "photo_silent_ms": 14.7,
+      "photo_mechanical_ms": 3.9,
+      "video_modes": {
+        "4k_ff": 14.5,
+        "default": 14.5
+      }
+    },
+    {
+      "id": "canon_r8",
+      "brand": "Canon",
+      "model": "EOS R8",
+      "aliases": ["Canon EOS R8", "EOS R8"],
+      "gyro_embedded": false,
+      "gyro_format": "None",
+      "photo_silent_ms": 14.7,
+      "photo_mechanical_ms": 4.2,
+      "video_modes": {
+        "4k_ff": 14.5,
+        "default": 14.5
+      }
+    },
+    {
+      "id": "nikon_z6m3",
+      "brand": "Nikon",
+      "model": "Z6 III",
+      "aliases": ["NIKON Z6_3", "NIKON Z 6III", "Z6III", "Z6 III"],
+      "gyro_embedded": false,
+      "gyro_format": "None",
+      "photo_silent_ms": 14.5,
+      "photo_mechanical_ms": 3.8,
+      "video_modes": {
+        "6k": 14.4,
+        "4k_ff": 9.5,
+        "default": 9.5
+      }
+    },
+    {
+      "id": "nikon_z8",
+      "brand": "Nikon",
+      "model": "Z8 / Z9",
+      "aliases": ["NIKON Z 8", "NIKON Z 9", "Z8", "Z9"],
+      "gyro_embedded": false,
+      "gyro_format": "None",
+      "photo_silent_ms": 3.7,
+      "photo_mechanical_ms": 3.7,
+      "video_modes": {
+        "8k": 14.5,
+        "4k_ff": 14.4,
+        "default": 14.4
+      }
+    },
+    {
+      "id": "fuji_xt5",
+      "brand": "Fujifilm",
+      "model": "X-T5 / X-H2",
+      "aliases": ["X-T5", "X-H2", "FUJIFILM X-T5", "FUJIFILM X-H2"],
+      "gyro_embedded": false,
+      "gyro_format": "None",
+      "photo_silent_ms": 42.0,
+      "photo_mechanical_ms": 4.0,
+      "video_modes": {
+        "6k": 23.0,
+        "4k_hq": 22.8,
+        "4k_apsc": 14.0,
+        "default": 22.8
+      }
+    },
+    {
+      "id": "fuji_xh2s",
+      "brand": "Fujifilm",
+      "model": "X-H2S",
+      "aliases": ["X-H2S", "FUJIFILM X-H2S"],
+      "gyro_embedded": false,
+      "gyro_format": "None",
+      "photo_silent_ms": 5.5,
+      "photo_mechanical_ms": 3.8,
+      "video_modes": {
+        "6k": 9.4,
+        "4k_apsc": 8.0,
+        "default": 8.0
+      }
+    },
+    {
+      "id": "panasonic_s5m2",
+      "brand": "Panasonic",
+      "model": "LUMIX S5 II / S5 IIX",
+      "aliases": ["DC-S5M2", "DC-S5M2X", "S5II", "S5IIX"],
+      "gyro_embedded": false,
+      "gyro_format": "None",
+      "photo_silent_ms": 44.0,
+      "photo_mechanical_ms": 4.2,
+      "video_modes": {
+        "6k": 21.8,
+        "4k_ff": 21.8,
+        "4k_apsc": 13.8,
+        "default": 21.8
+      }
+    },
+    {
+      "id": "bmpcc_6k",
+      "brand": "Blackmagic",
+      "model": "Pocket Cinema Camera 6K / Pro",
+      "aliases": ["Blackmagic Pocket Cinema Camera 6K", "BMPCC 6K", "BMPCC6K"],
+      "gyro_embedded": true,
+      "gyro_format": "BRAW Gyro",
+      "photo_silent_ms": 19.8,
+      "photo_mechanical_ms": 19.8,
+      "video_modes": {
+        "6k": 19.8,
+        "4k": 13.5,
+        "default": 19.8
+      }
+    },
+    {
+      "id": "gopro_hero12",
+      "brand": "GoPro",
+      "model": "HERO 11 / 12 / 13 Black",
+      "aliases": ["HERO11 Black", "HERO12 Black", "HERO13 Black", "GoPro"],
+      "gyro_embedded": true,
+      "gyro_format": "GoPro GPMF",
+      "photo_silent_ms": 15.0,
+      "photo_mechanical_ms": 15.0,
+      "video_modes": {
+        "5.3k": 14.5,
+        "4k": 12.2,
+        "default": 12.2
+      }
+    },
+    {
+      "id": "dji_pocket3",
+      "brand": "DJI",
+      "model": "Osmo Pocket 3",
+      "aliases": ["Osmo Pocket 3", "DJI OsmoPocket3", "OP3"],
+      "gyro_embedded": true,
+      "gyro_format": "DJI IMU",
+      "photo_silent_ms": 12.0,
+      "photo_mechanical_ms": 12.0,
+      "video_modes": {
+        "4k": 11.4,
+        "default": 11.4
+      }
+    },
+    {
+      "id": "dji_action5",
+      "brand": "DJI",
+      "model": "Osmo Action 4 / 5 Pro",
+      "aliases": ["Osmo Action 4", "Osmo Action 5 Pro", "DJI Action"],
+      "gyro_embedded": true,
+      "gyro_format": "DJI IMU",
+      "photo_silent_ms": 11.0,
+      "photo_mechanical_ms": 11.0,
+      "video_modes": {
+        "4k": 10.2,
+        "default": 10.2
+      }
+    },
+    {
+      "id": "apple_iphone15pro",
+      "brand": "Apple",
+      "model": "iPhone 15 Pro / 16 Pro",
+      "aliases": ["iPhone 15 Pro", "iPhone 15 Pro Max", "iPhone 16 Pro", "iPhone 16 Pro Max"],
+      "gyro_embedded": false,
+      "gyro_format": "CoreMotion Sidecar",
+      "photo_silent_ms": 10.0,
+      "photo_mechanical_ms": 10.0,
+      "video_modes": {
+        "4k": 8.2,
+        "default": 8.2
+      }
+    }
+  ]
+}

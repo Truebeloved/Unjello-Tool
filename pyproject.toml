@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unjello"
+version = "0.1.0"
+description = "Open-source GPU-accelerated lossless-color Rolling Shutter (果冻效应) repair tool for video and photography"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [
+    { name = "YearXTGZ" }
+]
+keywords = [
+    "rolling-shutter",
+    "unjello",
+    "video-stabilization",
+    "computational-photography",
+    "raw",
+    "dng",
+    "log-video",
+    "gpu",
+    "cuda",
+    "openfx"
+]
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "opencv-python-headless>=4.9",
+    "Pillow>=10.0",
+    "moderngl>=5.10",
+    "imageio-ffmpeg>=0.5",
+]
+
+[project.optional-dependencies]
+raw = ["rawpy>=0.19"]
+cuda = ["onnxruntime-gpu>=1.18", "rawpy>=0.19"]
+intel = ["onnxruntime-openvino>=1.18", "rawpy>=0.19"]
+directml = ["onnxruntime-directml>=1.18", "rawpy>=0.19"]
+dev = ["pytest>=8.0"]
+
+[project.scripts]
+unjello = "unjello.cli:main"
+unjello-gui = "unjello.gui.app:launch_gui"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+unjello = ["../data/*.json"]

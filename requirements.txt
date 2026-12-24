@@ -1,0 +1,7 @@
+# Core runtime (cross-vendor GPU via ModernGL + OpenCV + bundled FFmpeg)
+numpy>=1.26
+scipy>=1.11
+opencv-python-headless>=4.9
+Pillow>=10.0
+moderngl>=5.10
+imageio-ffmpeg>=0.5

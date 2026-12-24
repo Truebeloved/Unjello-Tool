@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# C++ / CMake / OFX Plugin Builds
+plugins/ofx/build/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Models & Heavy Local Media
+models/*.onnx
+models/*.engine
+samples/
+output/
+*.mp4
+*.mov
+*.mxf
+*.braw
+*.r3d
+*.arw
+*.ARW
+*.cr3
+*.CR3
+*.nef
+*.NEF
+*.raf
+*.RAF
+*.dng
+*.DNG
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

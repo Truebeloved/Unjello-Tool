@@ -1,0 +1,4 @@
+# Intel Arc (e.g. Arc B390 iGPU) / Cross-vendor Windows DirectML acceleration
+-r requirements.txt
+onnxruntime-directml>=1.18
+rawpy>=0.19
