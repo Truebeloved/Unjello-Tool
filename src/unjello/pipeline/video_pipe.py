@@ -1,14 +1,17 @@
-"""Lossless-Color 2-Pass Video Rolling Shutter Repair Pipeline.
+"""Lossless-Color Native Planar YUV 2-Pass Video Rolling Shutter Repair Pipeline.
 
-Upgrades over v0.1:
-  - True clip-wide globally optimal Safe Auto-Crop (never smears edges even when frame 0 is static
-    and later frames pan rapidly!).
-  - Lightweight Pass 1 Proxy Motion Analysis (`ffmpeg -vf scale=512:-2 -pix_fmt gray`) for Engine B
-    + cross-frame temporal smoothing of compact displacement grids (eliminates optical-flow micro-jitter).
-  - Embedded GoPro GPMF binary `GYRO` auto-extraction alongside sidecar `.gyro.csv/.gcsv/.json`.
-  - Non-deadlocking background stderr drainer threads for FFmpeg decoder & encoder.
-  - Container-aware muxing flags (`-movflags` only on MP4/MOV; MKV/AVI clean).
-  - Exact 10-bit/12-bit Log preservation via 16-bit rawvideo pipe + x265 VUI SPS & container color tags.
+Key noise-suppression & color-fidelity upgrades:
+  - True Native Planar YUV GPU Resampling (`yuv420p`, `yuv422p`, `yuv444p`, `yuv420p10le`,
+    `yuv422p10le`, `yuv444p10le`) — ZERO YUV<->RGB color matrix round-trip error, ZERO chroma
+    double-subsampling noise, 33%-50% faster pipe I/O!
+  - Asymmetric Luma/Chroma Noise-Safe Kernels:
+      * Y (Luma): Structure-Adaptive Anti-Ringing Cubic (`adaptive_cubic`) — sharp detail,
+        zero halo overshoot, zero flat-area noise boost, exact passthrough on zero shift!
+      * U & V (Chroma): Ring-Free Mitchell-Netravali (`mitchell`) — eliminates high-ISO chroma
+        color-speckle amplification & color fringe ringing!
+  - 5-tap scene-cut-aware Gaussian temporal smoothing `[0.06, 0.24, 0.40, 0.24, 0.06]` across
+    consecutive shots to crush frame-to-frame optical flow micro-shimmer.
+  - Even-aligned clip-wide 98th-percentile safe auto-crop (exact 4:2:0 / 4:2:2 chroma phase!).
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ import subprocess
 import threading
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -25,6 +28,7 @@ from ..camera_db import CameraDatabase
 from ..hardware import find_ffmpeg_executable
 from ..metadata import VideoMetadata, probe_video
 from ..resampler.engine import ResamplerEngine
+from ..resampler.noise import estimate_noise_sigma_norm
 from ..solver.gyro_solver import (
     GyroRollingShutterSolver,
     load_gyro_sidecar,
@@ -35,20 +39,34 @@ from ..solver.warp_field import CropBox, WarpField, intersect_crop_boxes
 
 VideoProgressCallback = Callable[[int, int, str], None]
 
+# Supported native planar YUV formats: pix_fmt -> (sub_x, sub_y, bit_depth, np_dtype)
+PLANAR_YUV_SPECS: Dict[str, Tuple[int, int, int, np.dtype]] = {
+    "yuv420p": (2, 2, 8, np.dtype(np.uint8)),
+    "yuvj420p": (2, 2, 8, np.dtype(np.uint8)),
+    "yuv422p": (2, 1, 8, np.dtype(np.uint8)),
+    "yuvj422p": (2, 1, 8, np.dtype(np.uint8)),
+    "yuv444p": (1, 1, 8, np.dtype(np.uint8)),
+    "yuvj444p": (1, 1, 8, np.dtype(np.uint8)),
+    "yuv420p10le": (2, 2, 10, np.dtype("<u2")),
+    "yuv422p10le": (2, 1, 10, np.dtype("<u2")),
+    "yuv444p10le": (1, 1, 10, np.dtype("<u2")),
+}
+
 
 @dataclass
 class VideoRepairOptions:
     auto_crop: bool = True
     keep_aspect: bool = False
     readout_ms_override: Optional[float] = None
-    engine_mode: str = "auto"  # 'auto' | 'gyro' | 'visual_hybrid' | 'visual_scanline'
-    backend: str = "auto"      # 'auto' | 'cuda' | 'gpu_gl' | 'opencl' | 'cpu'
-    kernel: str = "antiring"   # 'antiring' | 'catmull_rom' | 'fast_cubic'
+    engine_mode: str = "auto"        # 'auto' | 'gyro' | 'visual_hybrid' | 'visual_scanline'
+    backend: str = "auto"            # 'auto' | 'cuda' | 'gpu_gl' | 'opencl' | 'cpu'
+    kernel: str = "adaptive_cubic"   # 'adaptive_cubic' | 'antiring' | 'mitchell' | 'catmull_rom' | 'fast_cubic'
     gyro_file_override: Optional[Path] = None
     onnx_model_path: Optional[Path] = None
     output_master_codec: str = "same"  # 'same' | 'prores_hq' | 'h265_10bit' | 'h264'
     crf: int = 16
     temporal_smooth: bool = True
+    chroma_noise_safe: bool = True   # Use Ring-Free Mitchell-Netravali on U/V chroma planes
 
 
 @dataclass
@@ -63,11 +81,11 @@ class VideoRepairResult:
     log_profile_preserved: str
     bit_depth_preserved: int
     max_shift_px: float
+    planar_yuv_direct: bool = False
     cancelled: bool = False
 
 
 def _drain_stream(stream, sink: List[str]) -> None:
-    """Drain subprocess stderr in a background thread to prevent OS pipe buffer deadlocks."""
     try:
         data = stream.read()
         if data:
@@ -104,37 +122,98 @@ def _build_x265_vui_params(meta: VideoMetadata) -> str:
     return ":".join(params)
 
 
-def _choose_encoder_args(meta: VideoMetadata, opts: VideoRepairOptions) -> Tuple[List[str], str]:
+def _align_even_crop(cb: CropBox, full_w: int, full_h: int) -> CropBox:
+    """Guarantee even (x0, y0, width, height) for exact 4:2:0 & 4:2:2 planar YUV chroma phase."""
+    x0 = min(full_w - 16, (cb.x0 + 1) & ~1)
+    y0 = min(full_h - 16, (cb.y0 + 1) & ~1)
+    cw = max(16, (min(full_w, cb.x1) - x0) & ~1)
+    ch = max(16, (min(full_h, cb.y1) - y0) & ~1)
+    return CropBox(x0=x0, y0=y0, x1=x0 + cw, y1=y0 + ch)
+
+
+def _choose_pipe_and_encoder(meta: VideoMetadata, opts: VideoRepairOptions) -> Tuple[str, List[str], str]:
+    """Select native planar YUV pipe pixel format (zero YUV<->RGB noise!) and matching encoder args."""
     is_high_bit = meta.bit_depth >= 10
-    target_pix = meta.pix_fmt if meta.pix_fmt else ("yuv422p10le" if is_high_bit else "yuv420p")
-    if not target_pix.startswith("yuv"):
-        target_pix = "yuv422p10le" if is_high_bit else "yuv420p"
+    src_pix = (meta.pix_fmt or "").lower()
+    # Normalize legacy full-range j-prefixes to standard planar names (color_range flag handles range!)
+    norm_pix = src_pix.replace("yuvj", "yuv")
 
     if opts.output_master_codec == "prores_hq":
-        return ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"], ".mov"
+        pipe_pix = "yuv422p10le" if norm_pix not in ("yuv422p10le", "yuv444p10le") else norm_pix
+        return pipe_pix, ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"], ".mov"
 
     if opts.output_master_codec == "h265_10bit" or (opts.output_master_codec == "same" and is_high_bit):
-        pix = "yuv422p10le" if "422" in target_pix else "yuv420p10le"
-        return [
-            "-c:v",
-            "libx265",
-            "-crf",
-            str(opts.crf),
-            "-preset",
-            "medium",
-            "-pix_fmt",
-            pix,
-            "-x265-params",
-            _build_x265_vui_params(meta),
-            "-tag:v",
-            "hvc1",
-        ], meta.path.suffix.lower() or ".mp4"
+        if norm_pix in ("yuv422p10le", "yuv444p10le", "yuv420p10le"):
+            pipe_pix = norm_pix
+        else:
+            pipe_pix = "yuv422p10le" if "422" in norm_pix else "yuv420p10le"
+        return (
+            pipe_pix,
+            [
+                "-c:v",
+                "libx265",
+                "-crf",
+                str(opts.crf),
+                "-preset",
+                "medium",
+                "-pix_fmt",
+                pipe_pix,
+                "-x265-params",
+                _build_x265_vui_params(meta),
+                "-tag:v",
+                "hvc1",
+            ],
+            meta.path.suffix.lower() or ".mp4",
+        )
 
+    # 8-bit standard preserving native YUV planar subsampling (4:2:0 / 4:2:2 / 4:4:4)
+    pipe_pix = norm_pix if norm_pix in ("yuv420p", "yuv422p", "yuv444p") else "yuv420p"
     codec = "libx265" if meta.codec_name in ("hevc", "h265") else "libx264"
-    args = ["-c:v", codec, "-crf", str(opts.crf), "-preset", "medium", "-pix_fmt", target_pix]
+    args = ["-c:v", codec, "-crf", str(opts.crf), "-preset", "medium", "-pix_fmt", pipe_pix]
     if codec == "libx265":
         args.extend(["-x265-params", _build_x265_vui_params(meta), "-tag:v", "hvc1"])
-    return args, meta.path.suffix.lower() or ".mp4"
+    return pipe_pix, args, meta.path.suffix.lower() or ".mp4"
+
+
+def _scale_warp_for_chroma(warp: WarpField, cw: int, ch: int, sub_x: int, sub_y: int) -> WarpField:
+    """Scale compact or full WarpField cleanly into subsampled chroma (U/V) plane coordinates."""
+    inv_sx = 1.0 / float(sub_x)
+    inv_sy = 1.0 / float(sub_y)
+    if warp.compact_dx is not None and warp.compact_dy is not None:
+        return WarpField.from_compact_displacement(
+            height=ch,
+            width=cw,
+            compact_dx=(warp.compact_dx * inv_sx).astype(np.float32),
+            compact_dy=(warp.compact_dy * inv_sy).astype(np.float32),
+            method_name=warp.method_name,
+            materialize_full=False,
+        )
+    # Full map fallback
+    import cv2
+
+    mx_c = cv2.resize(warp.map_x, (cw, ch), interpolation=cv2.INTER_LINEAR) * inv_sx
+    my_c = cv2.resize(warp.map_y, (cw, ch), interpolation=cv2.INTER_LINEAR) * inv_sy
+    return WarpField(map_x=mx_c.astype(np.float32), map_y=my_c.astype(np.float32), method_name=warp.method_name)
+
+
+def _remap_plane_10bit_exact(
+    resampler: ResamplerEngine,
+    plane_10: np.ndarray,
+    warp: WarpField,
+    crop: Optional[CropBox],
+    kernel_override: Optional[str],
+    noise_sigma_override: Optional[float],
+) -> np.ndarray:
+    """Bit-exact 10-bit-in-uint16 (0..1023) GPU resampling via <<6 / >>6 full-range UNORM mapping."""
+    scaled16 = (plane_10.astype(np.uint16) << 6)
+    out16 = resampler.remap(
+        scaled16,
+        warp,
+        crop_box=crop,
+        kernel_override=kernel_override,
+        noise_sigma_override=noise_sigma_override,
+    )
+    return np.minimum(1023, (out16.astype(np.uint32) + 32) >> 6).astype("<u2")
 
 
 def _analyze_video_pass1_proxy(
@@ -146,7 +225,7 @@ def _analyze_video_pass1_proxy(
     progress_cb: Optional[VideoProgressCallback],
     stop_event: Optional[threading.Event],
 ) -> List[WarpField]:
-    """Pass 1: Decode lightweight 1-channel proxy stream, compute compact WarpFields + temporal smoothing."""
+    """Pass 1: Decode lightweight 1-channel proxy stream, compute compact WarpFields + 5-tap smoothing."""
     pw = min(meta.width, solver.analysis_width) & ~1
     ph = max(64, int(round(meta.height * (pw / float(meta.width)))) & ~1)
     frame_bytes = pw * ph
@@ -185,7 +264,6 @@ def _analyze_video_pass1_proxy(
         while f_curr is not None:
             if stop_event is not None and stop_event.is_set():
                 break
-            # Solve displacement field on tiny gray proxy, then scale displacement into native (W, H) units!
             w_p = solver.solve_frame(f_prev, f_curr, f_next, materialize_full=False)
             assert w_p.compact_dx is not None and w_p.compact_dy is not None
             sx = meta.width / float(pw)
@@ -214,19 +292,34 @@ def _analyze_video_pass1_proxy(
         proc.stdout.close()
         proc.wait(timeout=10)
 
-    # Scene-cut-aware temporal smoothing [0.2, 0.6, 0.2] across consecutive shots ONLY
-    if temporal_smooth and len(warps) >= 3:
+    # Scene-cut-aware 5-tap Gaussian temporal smoothing [0.06, 0.24, 0.40, 0.24, 0.06]
+    # Eliminates optical-flow frame-to-frame shimmer without smearing across hard cuts!
+    n = len(warps)
+    if temporal_smooth and n >= 3:
         dx_stack = np.stack([w.compact_dx for w in warps], axis=0)
         dy_stack = np.stack([w.compact_dy for w in warps], axis=0)
-        for i in range(1, len(warps) - 1):
+        weights_5 = (-2, 0.06), (-1, 0.24), (0, 0.40), (1, 0.24), (2, 0.06)
+        for i in range(n):
             if warps[i].is_cut_before or warps[i].is_cut_after:
                 continue
-            warps[i].compact_dx = np.ascontiguousarray(
-                0.2 * dx_stack[i - 1] + 0.6 * dx_stack[i] + 0.2 * dx_stack[i + 1], dtype=np.float32
-            )
-            warps[i].compact_dy = np.ascontiguousarray(
-                0.2 * dy_stack[i - 1] + 0.6 * dy_stack[i] + 0.2 * dy_stack[i + 1], dtype=np.float32
-            )
+            acc_x = np.zeros_like(dx_stack[0])
+            acc_y = np.zeros_like(dy_stack[0])
+            w_tot = 0.0
+            for off, wt in weights_5:
+                j = i + off
+                if j < 0 or j >= n:
+                    continue
+                # Stop window if any scene cut lies between i and j
+                lo, hi = min(i, j), max(i, j)
+                crossed = any(warps[k].is_cut_after or warps[k + 1].is_cut_before for k in range(lo, hi))
+                if crossed:
+                    continue
+                acc_x += wt * dx_stack[j]
+                acc_y += wt * dy_stack[j]
+                w_tot += wt
+            if w_tot > 0.0:
+                warps[i].compact_dx = np.ascontiguousarray(acc_x / w_tot, dtype=np.float32)
+                warps[i].compact_dy = np.ascontiguousarray(acc_y / w_tot, dtype=np.float32)
 
     return warps
 
@@ -239,7 +332,7 @@ def repair_video(
     progress_cb: Optional[VideoProgressCallback] = None,
     stop_event: Optional[threading.Event] = None,
 ) -> VideoRepairResult:
-    """Repair rolling shutter distortion across a video file while preserving Log/color/metadata."""
+    """Repair rolling shutter distortion across a video in native planar YUV space (zero RGB round-trip noise)."""
     opts = options or VideoRepairOptions()
     db = db or CameraDatabase()
     input_path = Path(input_path)
@@ -253,7 +346,7 @@ def repair_video(
         raise RuntimeError(f"无法读取视频尺寸: {input_path}")
 
     readout_ms = opts.readout_ms_override if opts.readout_ms_override is not None else meta.readout_ms
-    enc_args, suggested_ext = _choose_encoder_args(meta, opts)
+    pipe_pix, enc_args, suggested_ext = _choose_pipe_and_encoder(meta, opts)
 
     if output_path is None:
         ext = suggested_ext if opts.output_master_codec == "prores_hq" else input_path.suffix
@@ -262,7 +355,7 @@ def repair_video(
         output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Auto-route Engine A (Sidecar OR Embedded GoPro GPMF Gyro) vs Engine B (2-Pass Visual Optical Flow / AI)
+    # Auto-route Engine A (Gyro) vs Engine B (2-Pass Visual Optical Flow / AI)
     gyro_solver: Optional[GyroRollingShutterSolver] = None
     gyro_path = opts.gyro_file_override or meta.gyro_sidecar_path
     if opts.engine_mode in ("auto", "gyro"):
@@ -276,18 +369,19 @@ def repair_video(
 
     precomputed_warps: Optional[List[WarpField]] = None
     crop_box: Optional[CropBox] = None
-    out_w, out_h = meta.width, meta.height
+    out_w, out_h = meta.width & ~1, meta.height & ~1
 
     if gyro_solver is not None:
         engine_label = f"引擎 A: 陀螺仪 3D SO(3) 精确反投影 ({gyro_solver.track.source_name})"
         if opts.auto_crop:
-            crop_box = gyro_solver.compute_clip_safe_crop(
+            raw_cb = gyro_solver.compute_clip_safe_crop(
                 fps=meta.fps,
                 frame_count=max(1, meta.frame_count),
                 height=meta.height,
                 width=meta.width,
                 keep_aspect=opts.keep_aspect,
             )
+            crop_box = _align_even_crop(raw_cb, meta.width, meta.height)
             out_w, out_h = crop_box.width, crop_box.height
     else:
         visual_mode = "scanline_only" if opts.engine_mode == "visual_scanline" else "global_plus_local"
@@ -325,19 +419,34 @@ def repair_video(
             raise RuntimeError("未能从视频流中解码出任何帧。")
 
         if opts.auto_crop:
-            # Robust 98th-percentile clip-wide safe crop (immune to 1 glitch/cut frame!)
             frame_boxes = [w.compute_safe_crop(keep_aspect=False) for w in precomputed_warps]
-            crop_box = intersect_crop_boxes(
+            raw_cb = intersect_crop_boxes(
                 frame_boxes, meta.width, meta.height, keep_aspect=opts.keep_aspect, robust_percentile=98.0
             )
+            crop_box = _align_even_crop(raw_cb, meta.width, meta.height)
             out_w, out_h = crop_box.width, crop_box.height
 
-    # Pass 2: Full-resolution native bit-depth lossless-color GPU stream
-    use_16bit_pipe = meta.bit_depth >= 10
-    raw_pix_fmt = "rgb48le" if use_16bit_pipe else "rgb24"
-    dtype = np.uint16 if use_16bit_pipe else np.uint8
-    bytes_per_sample = 2 if use_16bit_pipe else 1
-    frame_nbytes = meta.width * meta.height * 3 * bytes_per_sample
+    # Ensure even source dimensions match planar YUV crop if no crop was requested
+    if crop_box is None and (out_w != meta.width or out_h != meta.height):
+        crop_box = CropBox(0, 0, out_w, out_h)
+
+    # Native Planar YUV stream layout (ZERO YUV<->RGB color conversion!)
+    sub_x, sub_y, pipe_bits, plane_dtype = PLANAR_YUV_SPECS[pipe_pix]
+    bps = plane_dtype.itemsize
+    yw, yh = meta.width, meta.height
+    cw_src, ch_src = yw // sub_x, yh // sub_y
+    y_bytes = yw * yh * bps
+    uv_bytes = cw_src * ch_src * bps
+    frame_nbytes = y_bytes + 2 * uv_bytes
+
+    chroma_crop: Optional[CropBox] = None
+    if crop_box is not None:
+        chroma_crop = CropBox(
+            x0=crop_box.x0 // sub_x,
+            y0=crop_box.y0 // sub_y,
+            x1=crop_box.x1 // sub_x,
+            y1=crop_box.y1 // sub_y,
+        )
 
     dec_cmd = [
         ffmpeg_exe,
@@ -349,9 +458,7 @@ def repair_video(
         "-f",
         "rawvideo",
         "-pix_fmt",
-        raw_pix_fmt,
-        "-sws_flags",
-        "accurate_rnd+full_chroma_int",
+        pipe_pix,
         "pipe:1",
     ]
 
@@ -370,7 +477,7 @@ def repair_video(
         "-f",
         "rawvideo",
         "-pix_fmt",
-        raw_pix_fmt,
+        pipe_pix,
         "-s",
         f"{out_w}x{out_h}",
         "-r",
@@ -409,6 +516,8 @@ def repair_video(
     cancelled = False
     used_backend = ""
     total_frames = len(precomputed_warps) if precomputed_warps is not None else max(1, meta.frame_count)
+    chroma_kernel = "mitchell" if opts.chroma_noise_safe else opts.kernel
+    cached_sigma: Optional[float] = None
 
     try:
         with ResamplerEngine(backend=opts.backend, kernel=opts.kernel) as resampler:
@@ -420,18 +529,50 @@ def repair_video(
                 buf = dec_proc.stdout.read(frame_nbytes)
                 if not buf or len(buf) < frame_nbytes:
                     break
-                frame = np.frombuffer(buf, dtype=dtype).reshape((meta.height, meta.width, 3))
+
+                mv = memoryview(buf)
+                y_plane = np.frombuffer(mv[0:y_bytes], dtype=plane_dtype).reshape((yh, yw))
+                u_plane = np.frombuffer(mv[y_bytes : y_bytes + uv_bytes], dtype=plane_dtype).reshape((ch_src, cw_src))
+                v_plane = np.frombuffer(mv[y_bytes + uv_bytes :], dtype=plane_dtype).reshape((ch_src, cw_src))
 
                 if gyro_solver is not None:
                     t_center = (frame_idx + 0.5) / max(1.0, meta.fps)
-                    warp = gyro_solver.solve_frame(t_center, meta.height, meta.width)
+                    warp_y = gyro_solver.solve_frame(t_center, yh, yw)
                 else:
                     assert precomputed_warps is not None
-                    warp = precomputed_warps[min(frame_idx, len(precomputed_warps) - 1)]
+                    warp_y = precomputed_warps[min(frame_idx, len(precomputed_warps) - 1)]
 
-                max_shift = max(max_shift, warp.max_displacement_px())
-                out_frame = resampler.remap(frame, warp, crop_box=crop_box)
-                enc_proc.stdin.write(np.ascontiguousarray(out_frame, dtype=dtype))
+                warp_uv = _scale_warp_for_chroma(warp_y, cw_src, ch_src, sub_x, sub_y)
+                max_shift = max(max_shift, warp_y.max_displacement_px())
+
+                # Re-estimate sensor noise sigma every 15 frames (negligible cost, adapts to lighting changes!)
+                if opts.kernel == "adaptive_cubic" and (cached_sigma is None or frame_idx % 15 == 0):
+                    cached_sigma = estimate_noise_sigma_norm(y_plane)
+
+                if pipe_bits == 10:
+                    y_out = _remap_plane_10bit_exact(
+                        resampler, y_plane, warp_y, crop_box, opts.kernel, cached_sigma
+                    )
+                    u_out = _remap_plane_10bit_exact(
+                        resampler, u_plane, warp_uv, chroma_crop, chroma_kernel, 0.0
+                    )
+                    v_out = _remap_plane_10bit_exact(
+                        resampler, v_plane, warp_uv, chroma_crop, chroma_kernel, 0.0
+                    )
+                else:
+                    y_out = resampler.remap(
+                        y_plane, warp_y, crop_box=crop_box, kernel_override=opts.kernel, noise_sigma_override=cached_sigma
+                    )
+                    u_out = resampler.remap(
+                        u_plane, warp_uv, crop_box=chroma_crop, kernel_override=chroma_kernel, noise_sigma_override=0.0
+                    )
+                    v_out = resampler.remap(
+                        v_plane, warp_uv, crop_box=chroma_crop, kernel_override=chroma_kernel, noise_sigma_override=0.0
+                    )
+
+                enc_proc.stdin.write(np.ascontiguousarray(y_out, dtype=plane_dtype))
+                enc_proc.stdin.write(np.ascontiguousarray(u_out, dtype=plane_dtype))
+                enc_proc.stdin.write(np.ascontiguousarray(v_out, dtype=plane_dtype))
 
                 frame_idx += 1
                 if progress_cb:
@@ -440,7 +581,7 @@ def repair_video(
                     progress_cb(
                         base_off + frame_idx,
                         max(1, denom),
-                        f"阶段 2/2 GPU 无损渲染 ({frame_idx}/{total_frames} 帧) | {used_backend} | 最大校正={max_shift:.1f}px",
+                        f"阶段 2/2 GPU 原生 YUV 无损渲染 ({frame_idx}/{total_frames} 帧) | {used_backend}",
                     )
     finally:
         try:
@@ -470,5 +611,6 @@ def repair_video(
         log_profile_preserved=meta.log_profile,
         bit_depth_preserved=meta.bit_depth,
         max_shift_px=max_shift,
+        planar_yuv_direct=True,
         cancelled=cancelled,
     )

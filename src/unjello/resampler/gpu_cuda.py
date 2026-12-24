@@ -1,8 +1,10 @@
-"""NVIDIA CUDA Custom RawKernel & OpenCV-CUDA Resampler (RTX 3060 12GB / RTX series).
+"""NVIDIA CUDA Custom RawKernel Resampler with Structure-Adaptive Noise-Safe Interpolation.
 
-When CuPy is installed on an NVIDIA CUDA GPU, launches a custom fused CUDA C kernel implementing
-the exact 16-tap Anti-Ringing Catmull-Rom operator + compact displacement grid bilinear fetch +
-GPU-side auto-crop directly in native uint8 / uint16 / float32 without intermediate copies!
+Mirrors the exact ModernGL noise-safe kernel family on NVIDIA CUDA cores (RTX 3060 12GB / RTX):
+  - Exact near-integer passthrough (0.0 dB extra noise on untouched scanlines)
+  - Structure-Adaptive hybrid kernel (Mitchell-Netravali on flat/noisy shadows -> Anti-Ringing
+    Catmull-Rom on real sharp edges) + dedicated Mitchell / Catmull-Rom / B-Spline modes
+  - Compact displacement grid bilinear fetch + GPU-side Auto-Crop in a single fused kernel!
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ from typing import Optional
 import numpy as np
 
 from ..solver.warp_field import CropBox, WarpField
+from .noise import estimate_noise_sigma_norm
 
 _CUDA_KERNEL_SRC = r"""
 extern "C" {
@@ -23,6 +26,30 @@ __device__ __forceinline__ void catmull_weights(float f, float w[4]) {
     w[1] =  1.0f - 2.5f * f2 + 1.5f * f3;
     w[2] =  0.5f * f + 2.0f * f2 - 1.5f * f3;
     w[3] = -0.5f * f2 + 0.5f * f3;
+}
+
+__device__ __forceinline__ void mitchell_weights(float f, float w[4]) {
+    float f2 = f * f;
+    float f3 = f2 * f;
+    w[0] = (-7.0f * f3 + 15.0f * f2 - 9.0f * f + 1.0f) / 18.0f;
+    w[1] = (21.0f * f3 - 36.0f * f2 + 16.0f) / 18.0f;
+    w[2] = (-21.0f * f3 + 27.0f * f2 + 9.0f * f + 1.0f) / 18.0f;
+    w[3] = (7.0f * f3 - 6.0f * f2) / 18.0f;
+}
+
+__device__ __forceinline__ void bspline_weights(float f, float w[4]) {
+    float f2 = f * f;
+    float f3 = f2 * f;
+    float omf = 1.0f - f;
+    w[0] = (omf * omf * omf) / 6.0f;
+    w[1] = (3.0f * f3 - 6.0f * f2 + 4.0f) / 6.0f;
+    w[2] = (-3.0f * f3 + 3.0f * f2 + 3.0f * f + 1.0f) / 6.0f;
+    w[3] = f3 / 6.0f;
+}
+
+__device__ __forceinline__ float smoothstep_f(float e0, float e1, float x) {
+    float t = fminf(fmaxf((x - e0) / fmaxf(1e-6f, e1 - e0), 0.0f), 1.0f);
+    return t * t * (3.0f - 2.0f * t);
 }
 
 __device__ __forceinline__ float sample_disp(
@@ -43,7 +70,7 @@ __device__ __forceinline__ float sample_disp(
     return (1.0f - fy) * ((1.0f - fx) * v00 + fx * v10) + fy * ((1.0f - fx) * v01 + fx * v11);
 }
 
-__global__ void unjello_catmull_rom_f32(
+__global__ void unjello_adaptive_cubic_f32(
     const float* __restrict__ src,
     const float* __restrict__ disp_x,
     const float* __restrict__ disp_y,
@@ -51,7 +78,7 @@ __global__ void unjello_catmull_rom_f32(
     int src_w, int src_h, int channels,
     int gw, int gh, int is_abs,
     int crop_x0, int crop_y0, int out_w, int out_h,
-    float antiring_strength
+    int kernel_mode, float antiring_strength, float noise_sigma_val
 ) {
     int ox = blockIdx.x * blockDim.x + threadIdx.x;
     int oy = blockIdx.y * blockDim.y + threadIdx.y;
@@ -72,36 +99,78 @@ __global__ void unjello_catmull_rom_f32(
         sy = full_y + sample_disp(disp_y, gw, gh, nx, ny);
     }
 
+    int dst_base = (oy * out_w + ox) * channels;
+    float near_x = floorf(sx + 0.5f);
+    float near_y = floorf(sy + 0.5f);
+    if (fabsf(sx - near_x) < 0.012f && fabsf(sy - near_y) < 0.012f) {
+        int cx = min(max((int)near_x, 0), src_w - 1);
+        int cy = min(max((int)near_y, 0), src_h - 1);
+        int sbase = (cy * src_w + cx) * channels;
+        for (int c = 0; c < channels; ++c) dst[dst_base + c] = src[sbase + c];
+        return;
+    }
+
     int ix = (int)floorf(sx);
     int iy = (int)floorf(sy);
     float fx = sx - (float)ix;
     float fy = sy - (float)iy;
-    float wx[4], wy[4];
-    catmull_weights(fx, wx);
-    catmull_weights(fy, wy);
 
-    int dst_base = (oy * out_w + ox) * channels;
+    // Measure 2x2 central contrast across channels for noise-adaptive weighting
+    float max_span = 0.0f;
+    float c_lo[4], c_hi[4];
+    for (int c = 0; c < channels && c < 4; ++c) {
+        int x0 = min(max(ix, 0), src_w - 1), x1 = min(max(ix + 1, 0), src_w - 1);
+        int y0 = min(max(iy, 0), src_h - 1), y1 = min(max(iy + 1, 0), src_h - 1);
+        float v00 = src[(y0 * src_w + x0) * channels + c];
+        float v10 = src[(y0 * src_w + x1) * channels + c];
+        float v01 = src[(y1 * src_w + x0) * channels + c];
+        float v11 = src[(y1 * src_w + x1) * channels + c];
+        c_lo[c] = fminf(fminf(v00, v10), fminf(v01, v11));
+        c_hi[c] = fmaxf(fmaxf(v00, v10), fmaxf(v01, v11));
+        max_span = fmaxf(max_span, c_hi[c] - c_lo[c]);
+    }
+
+    float wx[4], wy[4];
+    float ar = antiring_strength;
+    if (kernel_mode == 4) {
+        bspline_weights(fx, wx);
+        bspline_weights(fy, wy);
+        ar = 0.0f;
+    } else if (kernel_mode == 3) {
+        mitchell_weights(fx, wx);
+        mitchell_weights(fy, wy);
+    } else if (kernel_mode == 0) {
+        float wx_cr[4], wy_cr[4], wx_mn[4], wy_mn[4];
+        catmull_weights(fx, wx_cr);
+        catmull_weights(fy, wy_cr);
+        mitchell_weights(fx, wx_mn);
+        mitchell_weights(fy, wy_mn);
+        float ew = smoothstep_f(1.5f * noise_sigma_val, 3.8f * noise_sigma_val, max_span);
+        for (int k = 0; k < 4; ++k) {
+            wx[k] = wx_mn[k] + ew * (wx_cr[k] - wx_mn[k]);
+            wy[k] = wy_mn[k] + ew * (wy_cr[k] - wy_mn[k]);
+        }
+        ar = 1.0f + ew * (antiring_strength - 1.0f);
+    } else {
+        catmull_weights(fx, wx);
+        catmull_weights(fy, wy);
+        if (kernel_mode == 2) ar = 0.0f;
+    }
+
     for (int c = 0; c < channels; ++c) {
         float acc = 0.0f;
-        float lo = 1e30f;
-        float hi = -1e30f;
         for (int j = -1; j <= 2; ++j) {
             int cy = min(max(iy + j, 0), src_h - 1);
             float row_s = 0.0f;
             for (int i = -1; i <= 2; ++i) {
                 int cx = min(max(ix + i, 0), src_w - 1);
-                float v = src[(cy * src_w + cx) * channels + c];
-                row_s += wx[i + 1] * v;
-                if ((i == 0 || i == 1) && (j == 0 || j == 1)) {
-                    lo = fminf(lo, v);
-                    hi = fmaxf(hi, v);
-                }
+                row_s += wx[i + 1] * src[(cy * src_w + cx) * channels + c];
             }
             acc += wy[j + 1] * row_s;
         }
-        if (antiring_strength > 0.0f) {
-            float clamped = fminf(fmaxf(acc, lo), hi);
-            acc = acc + antiring_strength * (clamped - acc);
+        if (ar > 0.0f && c < 4) {
+            float clamped = fminf(fmaxf(acc, c_lo[c]), c_hi[c]);
+            acc = acc + ar * (clamped - acc);
         }
         dst[dst_base + c] = acc;
     }
@@ -112,22 +181,25 @@ __global__ void unjello_catmull_rom_f32(
 
 
 class CUDAResampler:
-    """High-precision fused CUDA RawKernel Anti-Ringing Catmull-Rom resampler."""
+    """High-precision fused CUDA RawKernel Noise-Adaptive Catmull-Rom / Mitchell resampler."""
 
-    def __init__(self, antiring_strength: float = 0.85) -> None:
+    def __init__(self, kernel: str = "adaptive_cubic", antiring_strength: float = 0.90) -> None:
         import cupy as cp  # type: ignore
 
         self.cp = cp
+        self.kernel = kernel
         self.antiring_strength = float(np.clip(antiring_strength, 0.0, 1.0))
         props = cp.cuda.runtime.getDeviceProperties(0)
         self.device_name = props["name"].decode("utf-8", errors="ignore")
-        self._kernel = cp.RawKernel(_CUDA_KERNEL_SRC, "unjello_catmull_rom_f32")
+        self._kernel = cp.RawKernel(_CUDA_KERNEL_SRC, "unjello_adaptive_cubic_f32")
 
     def remap_native(
         self,
         image: np.ndarray,
         warp: WarpField,
         crop_box: Optional[CropBox] = None,
+        kernel_override: Optional[str] = None,
+        noise_sigma_override: Optional[float] = None,
     ) -> np.ndarray:
         cp = self.cp
         h, w = image.shape[:2]
@@ -140,6 +212,17 @@ class CUDAResampler:
         else:
             crop_x0, crop_y0 = 0, 0
             out_w, out_h = w, h
+
+        k_name = kernel_override or self.kernel
+        k_mode = {"adaptive_cubic": 0, "antiring": 1, "catmull_rom": 2, "mitchell": 3, "fast_cubic": 4}.get(k_name, 0)
+
+        sigma_norm = (
+            float(noise_sigma_override)
+            if noise_sigma_override is not None
+            else (estimate_noise_sigma_norm(image) if k_mode == 0 else 0.0)
+        )
+        scale_val = 255.0 if orig_dtype == np.uint8 else (65535.0 if orig_dtype == np.uint16 else 1.0)
+        sigma_val = max(0.004 * scale_val, sigma_norm * scale_val)
 
         src_gpu = cp.asarray(np.ascontiguousarray(image, dtype=np.float32))
         if warp.compact_dx is not None and warp.compact_dy is not None:
@@ -176,7 +259,9 @@ class CUDAResampler:
                 np.int32(crop_y0),
                 np.int32(out_w),
                 np.int32(out_h),
+                np.int32(k_mode),
                 np.float32(self.antiring_strength),
+                np.float32(sigma_val),
             ),
         )
         out_f32 = cp.asnumpy(dst_gpu)

@@ -138,7 +138,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_rep.add_argument("input", help="输入视频或照片路径")
     p_rep.add_argument("-o", "--output", help="输出路径 (默认自动在原目录生成 *_unjello)")
     p_rep.add_argument("--backend", choices=("auto", "cuda", "gpu_gl", "opencl", "cpu"), default="auto", help="GPU/CPU 重采样后端")
-    p_rep.add_argument("--kernel", choices=("antiring", "catmull_rom", "fast_cubic"), default="antiring", help="重采样算子核 (默认抗振铃 Catmull-Rom)")
+    p_rep.add_argument(
+        "--kernel",
+        choices=("adaptive_cubic", "antiring", "mitchell", "catmull_rom", "fast_cubic"),
+        default="adaptive_cubic",
+        help="重采样算子核 (默认 adaptive_cubic: 边缘抗振铃锐利 + 暗部/高感无噪点放大)",
+    )
     p_rep.add_argument("--engine", choices=("auto", "gyro", "visual_hybrid", "visual_scanline"), default="auto", help="视频求解引擎")
     p_rep.add_argument("--codec", choices=("same", "prores_hq", "h265_10bit", "h264"), default="same", help="视频无损母版封装")
     p_rep.add_argument("--readout-ms", type=float, default=None, help="手动覆盖传感器读出时间 (毫秒)")

@@ -1,4 +1,3 @@
-# UnJello — 开源无损果冻效应（Rolling Shutter）修复工具
 # UnJello — 果冻效应（Rolling Shutter）修复工具
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -6,19 +5,18 @@
 [![Platform: Windows Native](https://img.shields.io/badge/Platform-Windows%20Native-0078D6.svg)](#)
 [![GPU: CUDA | Intel Arc | Vulkan/GL](https://img.shields.io/badge/GPU-CUDA%20%7C%20Intel%20Arc%20%7C%20DirectML%20%7C%20OpenGL-orange.svg)](#硬件自动适配机制)
 
-**UnJello** 是一款面向摄影师与影视后期工作流的开源果冻效应（Rolling Shutter）矫正引擎与原生桌面工具，采用经典系统级工具界面风格（类似 Windows 设备管理器 / CPU-Z / HWiNFO），零冗杂动效，专注**高精度几何矫正**与**原数据无损保真**。
 **UnJello** 是一款面向摄影师与影视后期工作流的开源果冻效应（Rolling Shutter）矫正引擎与原生桌面工具，专注**高精度几何矫正**与**原数据无损保真**。
 
 ---
 
 ## 核心特性
 
-1. **只算“位移场”，绝不篡改像素色彩（原数据域重采样）**
-1. **原数据域重采样**
-   - 算法/AI 仅在代理图上输出 32-bit 浮点二维几何位移场（Warp Field），最终重采样直接在**原始高比特率 Log / 线性 RAW 数值域**通过 GPU 高精度插值（Catmull-Rom / Lanczos）完成。
-   - **Log 视频进 -> Log 视频出**：不套 LUT、不做色调映射、保留原色彩空间标签（`S-Log3` / `C-Log` / `V-Log` / `N-Log` / `F-Log` / `HLG` / `PQ`）、时间码、音频轨无损直拷。
+1. **原数据域无损重采样 & 零额外噪声架构**
+   - **原生平面 YUV 直通渲染**：Log 视频（`yuv420p10le / yuv422p10le / yuv444p10le` 等）全程直接在原生 `Y / U / V` 平面做 GPU 重采样，彻底消除 `YUV ↔ RGB` 色彩矩阵往返转换噪点与色度二次采样损失；保留原色彩空间标签（`S-Log3` / `C-Log` / `V-Log` / `N-Log` / `F-Log` / `HLG` / `PQ`）、时间码与音频无损直拷。
+   - **结构自适应抑噪算子（`adaptive_cubic`）**：自动通过 Immerkaer 拉普拉斯 MAD 实时估算图像噪底 $\sigma$ —— 未偏移扫描行精确直通（0 dB 额外噪点），真实边缘采用抗振铃 Catmull-Rom，暗部/高感平坦区平滑收敛至无过冲 Mitchell-Netravali，色度 U/V 单独采用无振铃 Mitchell，彻底抑制噪点放大、黑白振铃光晕与水平相位条纹。
+   - **高感抗噪代理分析**：视频光流与单图直线检测仅在代理轨进行保边预降噪，配合噪底自适应死区门控与 5-tap 镜头切点感知高斯时域平滑，高感夜景也能保持位移场丝滑无微抖。
    - **常规图片（JPG / PNG / TIFF / DNG）同格式进出**：保留完整 EXIF / ICC / 拍摄元数据。
-   - **厂商私有 RAW（`.ARW` / `.CR3` / `.NEF` / `.RAF`）输出行业标准 Linear DNG**：由于厂商私有 RAW 加密封闭且 Bayer 阵列不可直接做非整数扭曲，采用与 Adobe / DxO PureRAW 相同的国际标准真 RAW 路线，保留 100% 线性动态范围与全部 EXIF/色彩矩阵信息。
+   - **厂商私有 RAW（`.ARW` / `.CR3` / `.NEF` / `.RAF`）输出行业标准 Linear DNG 1.4**：采用与 Adobe / DxO PureRAW 相同的国际标准真 RAW 路线，保留 100% 线性动态范围与全部 EXIF/色彩矩阵信息。
 
 2. **多引擎自动路由（Auto-Routing）**
    - **视频模式**：
@@ -28,25 +26,17 @@
      - **连拍多帧模式（Burst）**：自动扫描同目录下毫秒级连拍序列（按 `SubSecDateTimeOriginal` 与焦段分组），借助相邻帧精准反推扫描位移。
      - **单图模式**：支持内置直线几何斜切求解（Manhattan / LSD 建筑垂直线约束）、ONNX AI 位移场插件接口，以及**交互式参考线矫正**（手动画 1~2 条本应笔直/竖直的参考线即可精确拉直）。
 
-<<<<<<< HEAD
 3. **四层自愈式全显卡硬件加速架构**
    - 启动即自动通过 Windows DXGI + CUDA + OpenGL + OpenCL + ONNX Runtime 探测本机硬件（自动拦截并跳过 RDP/软件渲染器）：
-     - **层级 1 — NVIDIA CUDA 定制 RawKernel**（如 RTX 3060 12GB）：融合抗振铃 Catmull-Rom + 紧致位移网格插值 + GPU 端直接裁切 + NVDEC/NVENC。
-     - **层级 2 — OpenGL 3.3+ 零拷贝原生位深 Shader**（如 Intel Arc B390 / NVIDIA / AMD）：原生 3 通道 `RGB8` / **16-bit UNORM `RGB16 (nu2)`** 零转换直传直读，内置 **抗振铃（Anti-Ringing）16-tap Catmull-Rom** 算子与 **自适应显存分块（VRAM Tiling）**（轻松处理 50MP–100MP RAW 与 8K 素材，零接缝不爆显存）。
-     - **层级 3 — 跨厂商 OpenCL GPU 算子（`cv2.UMat`）**：Intel / AMD / NVIDIA 驱动自带，无 OpenGL 环境（如远程桌面）无缝接管。
+     - **层级 1 — NVIDIA CUDA 定制 RawKernel**：融合结构自适应抑噪 Catmull-Rom/Mitchell + 紧致位移网格插值 + GPU 端直接裁切 + NVDEC/NVENC。
+     - **层级 2 — OpenGL 3.3+ 零拷贝原生位深 Shader**（Intel / NVIDIA / AMD 通吃）：原生单/三通道 `RGB8 / R8` 与 **16-bit UNORM `RGB16 / R16 (nu2)`** 零转换直传直读，内置结构自适应抑噪算子与 **自适应显存分块（VRAM Tiling）**（轻松处理 50MP–100MP RAW 与 8K 素材，零接缝不爆显存）。
+     - **层级 3 — 跨厂商 OpenCL GPU 算子（`cv2.UMat`）**：Intel / AMD / NVIDIA 驱动自带，无 OpenGL 环境下无缝接管。
      - **层级 4 — 多线程 SIMD CPU Float32 + 运行时自愈降级**：若任意 GPU 后端在批处理中发生显存不足或驱动超时重置，引擎自动切换分块重试并平滑降级至备用后端，队列绝不中断。
-=======
-3. **全显卡自动探测与硬件加速**
-   - 启动即自动通过 Windows DXGI + OpenGL + CUDA + ONNX Runtime 探测本机所有显卡与加速能力：
-     - **NVIDIA 显卡**：自动优先启用 **CUDA / TensorRT + NVDEC/NVENC + GPU Shader 重采样**。
-     - **Intel 核显/独显**：自动启用 **OpenGL/Vulkan GPU Shader 重采样 + Intel QSV 10-bit 硬件编解码 + OpenVINO / DirectML**。
-     - **AMD / 其他显卡**：自动启用 **DirectML + OpenGL GPU Shader**，极端情况下平滑降级至 32-bit 浮点 CPU 兜底。
->>>>>>> 82214e6647447676b20931049df4e96e4bd0dc54
 
 4. **三合一形态：原生 HiDPI 桌面工具 + CLI 命令行 + DaVinci OFX 插件**
    - **原生桌面工具**：经典 Windows 系统工具箱界面（Per-Monitor DPI v2 感知，2K/3K/4K 高分屏 150%/200% 缩放下文字与矢量重绘图标锐利清晰，内置 4K GPU 测速与照片参考线校准）。
-   - **CLI 命令行**：`unjello probe` / `unjello hwinfo` / `unjello repair --backend ... --kernel antiring`。
-   - **DaVinci Resolve OpenFX 插件源码**（`plugins/ofx/`）：原生 C++ 32-bit 浮点插件（支持 1D 4-tap 极速路径与 9:16 竖屏扫描轴），直接在调色时间线挂载免转码。
+   - **CLI 命令行**：`unjello probe` / `unjello hwinfo` / `unjello repair --backend auto --kernel adaptive_cubic`。
+   - **DaVinci Resolve OpenFX 插件源码**（`plugins/ofx/`）：原生 C++ 32-bit 浮点插件（支持结构自适应抑噪、1D 4-tap 极速路径与 9:16 竖屏扫描轴），直接在调色时间线挂载免转码。
 
 ---
 
@@ -59,11 +49,9 @@
 pip install -r requirements.txt
 pip install -e .
 
-# NVIDIA 显卡（例如 RTX 3060 12GB）推荐追加 CUDA / RAW 扩展：
 # NVIDIA 显卡推荐追加 CUDA / RAW 扩展：
 pip install -r requirements-cuda.txt
 
-# Intel Arc 核显（例如 Arc B390）或 AMD 显卡推荐追加 DirectML / RAW 扩展：
 # Intel Arc 核显 或 AMD 显卡推荐追加 DirectML / RAW 扩展：
 pip install -r requirements-intel.txt
 ```

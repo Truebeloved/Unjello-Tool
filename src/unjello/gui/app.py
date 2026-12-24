@@ -139,7 +139,7 @@ class UnJelloApp(tk.Tk):
 
         # Parameter variables
         self.var_backend = tk.StringVar(value="auto")
-        self.var_kernel = tk.StringVar(value="antiring")
+        self.var_kernel = tk.StringVar(value="adaptive_cubic")
         self.var_video_engine = tk.StringVar(value="auto")
         self.var_master_codec = tk.StringVar(value="same")
         self.var_auto_crop = tk.BooleanVar(value=True)
@@ -331,7 +331,7 @@ class UnJelloApp(tk.Tk):
         ttk.Combobox(
             cfg_box,
             textvariable=self.var_kernel,
-            values=("antiring", "catmull_rom", "fast_cubic"),
+            values=("adaptive_cubic", "antiring", "mitchell", "catmull_rom", "fast_cubic"),
             state="readonly",
             width=18,
         ).grid(row=0, column=3, sticky=tk.W, padx=px, pady=py)

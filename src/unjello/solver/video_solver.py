@@ -18,6 +18,7 @@ from typing import Dict, List, Optional, Tuple
 import cv2
 import numpy as np
 
+from ..resampler.noise import estimate_noise_sigma_norm
 from .onnx_engine import ONNXDisplacementModel
 from .warp_field import WarpField
 
@@ -79,6 +80,14 @@ class VideoRollingShutterSolver:
 
         small = cv2.resize(u8, (nw, nh), interpolation=cv2.INTER_AREA) if (nw != w or nh != h) else u8
         gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY) if small.ndim == 3 else small
+
+        # Noise-immune proxy pre-filtering: NEVER touches original pixels, strictly stabilizes optical flow
+        # under high-ISO night / Log shadow sensor noise!
+        sigma = estimate_noise_sigma_norm(gray)
+        if sigma > 0.032:
+            gray = cv2.bilateralFilter(gray, d=5, sigmaColor=float(min(45.0, sigma * 500.0)), sigmaSpace=4.0)
+        elif sigma > 0.012:
+            gray = cv2.GaussianBlur(gray, (3, 3), sigmaX=0.85)
 
         self._proxy_cache[fid] = gray
         self._proxy_order.append(fid)
@@ -224,13 +233,15 @@ class VideoRollingShutterSolver:
             vx_use, vy_use = vx_g, vy_g
             ax_use, ay_use = ax_g, ay_g
         else:
-            # Smooth local residual & gate by confidence so flat sky/walls stay 100% ripple-free
-            # while moving cars/subjects get accurately straightened!
-            res_vx = cv2.GaussianBlur(v_proxy[:, :, 0] - vx_g, (0, 0), sigmaX=4.0, sigmaY=4.0)
-            res_vy = cv2.GaussianBlur(v_proxy[:, :, 1] - vy_g, (0, 0), sigmaX=4.0, sigmaY=4.0)
+            # Measure source noise floor to adaptively tighten local residual gating on noisy high-ISO shots
+            src_sigma = estimate_noise_sigma_norm(curr_frame)
+            res_blur = 4.0 + min(5.0, src_sigma * 60.0)
+            res_vx = cv2.GaussianBlur(v_proxy[:, :, 0] - vx_g, (0, 0), sigmaX=res_blur, sigmaY=res_blur)
+            res_vy = cv2.GaussianBlur(v_proxy[:, :, 1] - vy_g, (0, 0), sigmaX=res_blur, sigmaY=res_blur)
             res_mag = np.hypot(res_vx, res_vy)
-            # Only activate local residual where motion significantly differs from global (> 1.2 px/frame)
-            local_gate = np.clip((res_mag - 1.2) / 3.0, 0.0, 1.0) * cv2.GaussianBlur(conf, (0, 0), 3.0)
+            # Clean footage stays sensitive (1.2 px); high-ISO footage raises deadzone to block grain ripples!
+            local_thresh = 1.2 + min(4.5, src_sigma * 55.0)
+            local_gate = np.clip((res_mag - local_thresh) / 3.0, 0.0, 1.0) * cv2.GaussianBlur(conf, (0, 0), 3.0)
             vx_use = vx_g + local_gate * res_vx
             vy_use = vy_g + local_gate * res_vy
             ax_use = ax_g
@@ -260,6 +271,9 @@ class VideoRollingShutterSolver:
         grid_h = min(nh, 72)
         cdx = cv2.resize(dx_p * inv_sx, (grid_w, grid_h), interpolation=cv2.INTER_AREA).astype(np.float32)
         cdy = cv2.resize(dy_p * inv_sy, (grid_w, grid_h), interpolation=cv2.INTER_AREA).astype(np.float32)
+        # Mild spatial regularization on compact displacement grid prevents high-frequency pixel boiling
+        cdx = cv2.GaussianBlur(cdx, (3, 3), sigmaX=0.6)
+        cdy = cv2.GaussianBlur(cdy, (3, 3), sigmaX=0.6)
 
         wf = WarpField.from_compact_displacement(
             height=h,

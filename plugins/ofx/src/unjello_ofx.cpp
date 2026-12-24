@@ -1,13 +1,15 @@
 /*
- * UnJello OpenFX (OFX) Plugin for DaVinci Resolve / Nuke / Vegas
+ * UnJello OpenFX (OFX) Plugin v1.2 for DaVinci Resolve / Nuke / Vegas
  *
  * Operates natively in 32-bit float RGBA timeline color space (S-Log3 / C-Log / V-Log / ACES / Linear)
  * with zero LUTs, zero tone mapping, and zero transcoding.
  *
- * Performance optimization:
- *   - Uses 4-tap 1D Catmull-Rom fast-path when Zoom == 1.0 (4x faster real-time playback)
- *   - Full 16-tap 2D Catmull-Rom when Zoom > 1.0
- *   - Supports both standard horizontal (Top-Bottom) and vertical 9:16 (Left-Right) readout axes
+ * Noise-suppression & performance optimizations:
+ *   - Exact near-integer passthrough (0.0 dB extra noise on untouched center scanlines)
+ *   - Structure-Adaptive Mitchell-Netravali / Anti-Ringing Catmull-Rom kernel (suppresses high-ISO
+ *     noise amplification & ringing halos in Log shadows while preserving crisp real edges)
+ *   - Fast 4-tap 1D horizontal path when Zoom == 1.0 (4x faster real-time playback)
+ *   - Supports both horizontal (Top-Bottom) and vertical 9:16 (Left-Right) readout axes
  */
 
 #include "ofx_minimal.h"
@@ -21,15 +23,27 @@ static const OfxPropertySuiteV1 *gPropSuite = nullptr;
 static const OfxImageEffectSuiteV1 *gEffectSuite = nullptr;
 static const OfxParameterSuiteV1 *gParamSuite = nullptr;
 
-static inline float catmull_rom_weight(float x) {
-    float ax = std::fabs(x);
-    if (ax < 1.0f) {
-        return 1.5f * ax * ax * ax - 2.5f * ax * ax + 1.0f;
-    }
-    if (ax < 2.0f) {
-        return -0.5f * ax * ax * ax + 2.5f * ax * ax - 4.0f * ax + 2.0f;
-    }
-    return 0.0f;
+static inline void catmull_rom_4(float f, float w[4]) {
+    float f2 = f * f;
+    float f3 = f2 * f;
+    w[0] = -0.5f * f + f2 - 0.5f * f3;
+    w[1] = 1.0f - 2.5f * f2 + 1.5f * f3;
+    w[2] = 0.5f * f + 2.0f * f2 - 1.5f * f3;
+    w[3] = -0.5f * f2 + 0.5f * f3;
+}
+
+static inline void mitchell_4(float f, float w[4]) {
+    float f2 = f * f;
+    float f3 = f2 * f;
+    w[0] = (-7.0f * f3 + 15.0f * f2 - 9.0f * f + 1.0f) / 18.0f;
+    w[1] = (21.0f * f3 - 36.0f * f2 + 16.0f) / 18.0f;
+    w[2] = (-21.0f * f3 + 27.0f * f2 + 9.0f * f + 1.0f) / 18.0f;
+    w[3] = (7.0f * f3 - 6.0f * f2) / 18.0f;
+}
+
+static inline float smoothstep_f(float e0, float e1, float x) {
+    float t = std::max(0.0f, std::min(1.0f, (x - e0) / std::max(1e-6f, e1 - e0)));
+    return t * t * (3.0f - 2.0f * t);
 }
 
 static inline const float *fetch_pixel_clamped(
@@ -100,6 +114,7 @@ static OfxStatus action_describe_in_context(OfxImageEffectHandle effect) {
         define_double_param(paramSet, "wobble_quad", "Curvature / Accel (px)", 0.0, -200.0, 200.0);
         define_double_param(paramSet, "zoom_crop", "Edge Crop Zoom", 1.0, 1.0, 1.5);
         define_double_param(paramSet, "vertical_mode", "Portrait 9:16 Axis (0=H, 1=V)", 0.0, 0.0, 1.0);
+        define_double_param(paramSet, "antiring_noise_guard", "Noise & Anti-Ringing Guard", 0.9, 0.0, 1.0);
     }
     return kOfxStatOK;
 }
@@ -113,16 +128,18 @@ static OfxStatus action_render(OfxImageEffectHandle effect, OfxPropertySetHandle
     OfxParamSetHandle paramSet = nullptr;
     gEffectSuite->getParamSet(effect, &paramSet);
 
-    double skew_px = 0.0, quad_px = 0.0, zoom = 1.0, vmode = 0.0;
-    OfxParamHandle p_skew = nullptr, p_quad = nullptr, p_zoom = nullptr, p_vmode = nullptr;
+    double skew_px = 0.0, quad_px = 0.0, zoom = 1.0, vmode = 0.0, antiring = 0.9;
+    OfxParamHandle p_skew = nullptr, p_quad = nullptr, p_zoom = nullptr, p_vmode = nullptr, p_ar = nullptr;
     gParamSuite->paramGetHandle(paramSet, "skew_strength", &p_skew, nullptr);
     gParamSuite->paramGetHandle(paramSet, "wobble_quad", &p_quad, nullptr);
     gParamSuite->paramGetHandle(paramSet, "zoom_crop", &p_zoom, nullptr);
     gParamSuite->paramGetHandle(paramSet, "vertical_mode", &p_vmode, nullptr);
+    gParamSuite->paramGetHandle(paramSet, "antiring_noise_guard", &p_ar, nullptr);
     if (p_skew) gParamSuite->paramGetValueAtTime(p_skew, time, &skew_px);
     if (p_quad) gParamSuite->paramGetValueAtTime(p_quad, time, &quad_px);
     if (p_zoom) gParamSuite->paramGetValueAtTime(p_zoom, time, &zoom);
     if (p_vmode) gParamSuite->paramGetValueAtTime(p_vmode, time, &vmode);
+    if (p_ar) gParamSuite->paramGetValueAtTime(p_ar, time, &antiring);
 
     OfxImageClipHandle srcClip = nullptr, dstClip = nullptr;
     gEffectSuite->clipGetHandle(effect, "Source", &srcClip, nullptr);
@@ -155,6 +172,7 @@ static OfxStatus action_render(OfxImageEffectHandle effect, OfxPropertySetHandle
     const float inv_w = 1.0f / std::max(1.0f, static_cast<float>(srcBounds.x2 - srcBounds.x1));
     const float inv_h = 1.0f / std::max(1.0f, static_cast<float>(srcBounds.y2 - srcBounds.y1));
     const float inv_zoom = 1.0f / std::max(1.0f, static_cast<float>(zoom));
+    const float ar_f = std::max(0.0f, std::min(1.0f, static_cast<float>(antiring)));
     const bool portrait_axis = (vmode >= 0.5);
     const bool fast_1d_horizontal = (!portrait_axis && std::fabs(zoom - 1.0) < 1e-5);
 
@@ -163,37 +181,53 @@ static OfxStatus action_render(OfxImageEffectHandle effect, OfxPropertySetHandle
         float *dstRow = reinterpret_cast<float *>(dstBase + static_cast<ptrdiff_t>(y - dstBounds.y1) * dstRowBytes);
 
         if (fast_1d_horizontal) {
-            // Fast 4-tap 1D horizontal Catmull-Rom (4x faster when Zoom == 1.0!)
             float yn = (static_cast<float>(y) - cy) * inv_h;
             float row_shift = static_cast<float>(skew_px) * yn + static_cast<float>(quad_px) * (yn * yn - 0.083333f);
+            float near_s = std::floor(row_shift + 0.5f);
+            bool exact_int = (std::fabs(row_shift - near_s) < 0.012f);
+
             for (int x = win.x1; x < win.x2; ++x) {
+                float *dstPx = dstRow + static_cast<ptrdiff_t>(x - dstBounds.x1) * 4;
+                if (exact_int) {
+                    const float *p = fetch_pixel_clamped(srcBase, srcRowBytes, x + static_cast<int>(near_s), y, srcBounds);
+                    std::memcpy(dstPx, p, sizeof(float) * 4);
+                    continue;
+                }
                 float sx = static_cast<float>(x) + row_shift;
                 int ix = static_cast<int>(std::floor(sx));
                 float fx = sx - static_cast<float>(ix);
-                float wx[4] = {
-                    catmull_rom_weight(-1.0f - fx),
-                    catmull_rom_weight(0.0f - fx),
-                    catmull_rom_weight(1.0f - fx),
-                    catmull_rom_weight(2.0f - fx),
-                };
-                float out_rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                for (int i = 0; i < 4; ++i) {
-                    const float *p = fetch_pixel_clamped(srcBase, srcRowBytes, ix + i - 1, y, srcBounds);
-                    out_rgba[0] += wx[i] * p[0];
-                    out_rgba[1] += wx[i] * p[1];
-                    out_rgba[2] += wx[i] * p[2];
-                    out_rgba[3] += wx[i] * p[3];
+
+                const float *p0 = fetch_pixel_clamped(srcBase, srcRowBytes, ix - 1, y, srcBounds);
+                const float *p1 = fetch_pixel_clamped(srcBase, srcRowBytes, ix, y, srcBounds);
+                const float *p2 = fetch_pixel_clamped(srcBase, srcRowBytes, ix + 1, y, srcBounds);
+                const float *p3 = fetch_pixel_clamped(srcBase, srcRowBytes, ix + 2, y, srcBounds);
+
+                float span = std::max(
+                    std::fabs(p2[0] - p1[0]),
+                    std::max(std::fabs(p2[1] - p1[1]), std::fabs(p2[2] - p1[2]))
+                );
+                float ew = smoothstep_f(0.015f, 0.055f, span);
+                float w_cr[4], w_mn[4], wx[4];
+                catmull_rom_4(fx, w_cr);
+                mitchell_4(fx, w_mn);
+                for (int k = 0; k < 4; ++k) wx[k] = w_mn[k] + ew * (w_cr[k] - w_mn[k]);
+
+                for (int c = 0; c < 4; ++c) {
+                    float val = wx[0] * p0[c] + wx[1] * p1[c] + wx[2] * p2[c] + wx[3] * p3[c];
+                    if (ar_f > 0.0f) {
+                        float lo = std::min(p1[c], p2[c]);
+                        float hi = std::max(p1[c], p2[c]);
+                        float clamped = std::max(lo, std::min(hi, val));
+                        float ar_eff = 1.0f + ew * (ar_f - 1.0f);
+                        val = val + ar_eff * (clamped - val);
+                    }
+                    dstPx[c] = val;
                 }
-                float *dstPx = dstRow + static_cast<ptrdiff_t>(x - dstBounds.x1) * 4;
-                dstPx[0] = out_rgba[0];
-                dstPx[1] = out_rgba[1];
-                dstPx[2] = out_rgba[2];
-                dstPx[3] = out_rgba[3];
             }
             continue;
         }
 
-        // General 16-tap 2D Catmull-Rom (handles zoom crop & portrait 9:16 readout axis)
+        // General 16-tap 2D Noise-Adaptive Mitchell/Catmull-Rom with Anti-Ringing
         float y_zoom = (static_cast<float>(y) - cy) * inv_zoom + cy;
         float yn = (y_zoom - cy) * inv_h;
         float h_shift = portrait_axis ? 0.0f
@@ -201,6 +235,7 @@ static OfxStatus action_render(OfxImageEffectHandle effect, OfxPropertySetHandle
                                          static_cast<float>(quad_px) * (yn * yn - 0.083333f));
 
         for (int x = win.x1; x < win.x2; ++x) {
+            float *dstPx = dstRow + static_cast<ptrdiff_t>(x - dstBounds.x1) * 4;
             float x_zoom = (static_cast<float>(x) - cx) * inv_zoom + cx;
             float xn = (x_zoom - cx) * inv_w;
             float v_shift = portrait_axis ? (static_cast<float>(skew_px) * xn +
@@ -214,18 +249,29 @@ static OfxStatus action_render(OfxImageEffectHandle effect, OfxPropertySetHandle
             float fx = sx - static_cast<float>(ix);
             float fy = sy - static_cast<float>(iy);
 
-            float wx[4] = {
-                catmull_rom_weight(-1.0f - fx),
-                catmull_rom_weight(0.0f - fx),
-                catmull_rom_weight(1.0f - fx),
-                catmull_rom_weight(2.0f - fx),
-            };
-            float wy[4] = {
-                catmull_rom_weight(-1.0f - fy),
-                catmull_rom_weight(0.0f - fy),
-                catmull_rom_weight(1.0f - fy),
-                catmull_rom_weight(2.0f - fy),
-            };
+            const float *c00 = fetch_pixel_clamped(srcBase, srcRowBytes, ix, iy, srcBounds);
+            const float *c10 = fetch_pixel_clamped(srcBase, srcRowBytes, ix + 1, iy, srcBounds);
+            const float *c01 = fetch_pixel_clamped(srcBase, srcRowBytes, ix, iy + 1, srcBounds);
+            const float *c11 = fetch_pixel_clamped(srcBase, srcRowBytes, ix + 1, iy + 1, srcBounds);
+
+            float lo[4], hi[4];
+            float span = 0.0f;
+            for (int c = 0; c < 4; ++c) {
+                lo[c] = std::min(std::min(c00[c], c10[c]), std::min(c01[c], c11[c]));
+                hi[c] = std::max(std::max(c00[c], c10[c]), std::max(c01[c], c11[c]));
+                if (c < 3) span = std::max(span, hi[c] - lo[c]);
+            }
+            float ew = smoothstep_f(0.015f, 0.055f, span);
+
+            float wx_cr[4], wy_cr[4], wx_mn[4], wy_mn[4], wx[4], wy[4];
+            catmull_rom_4(fx, wx_cr);
+            catmull_rom_4(fy, wy_cr);
+            mitchell_4(fx, wx_mn);
+            mitchell_4(fy, wy_mn);
+            for (int k = 0; k < 4; ++k) {
+                wx[k] = wx_mn[k] + ew * (wx_cr[k] - wx_mn[k]);
+                wy[k] = wy_mn[k] + ew * (wy_cr[k] - wy_mn[k]);
+            }
 
             float out_rgba[4] = {0.0f, 0.0f, 0.0f, 0.0f};
             for (int j = 0; j < 4; ++j) {
@@ -238,12 +284,15 @@ static OfxStatus action_render(OfxImageEffectHandle effect, OfxPropertySetHandle
                     out_rgba[3] += w * p[3];
                 }
             }
-
-            float *dstPx = dstRow + static_cast<ptrdiff_t>(x - dstBounds.x1) * 4;
-            dstPx[0] = out_rgba[0];
-            dstPx[1] = out_rgba[1];
-            dstPx[2] = out_rgba[2];
-            dstPx[3] = out_rgba[3];
+            for (int c = 0; c < 4; ++c) {
+                float val = out_rgba[c];
+                if (ar_f > 0.0f) {
+                    float clamped = std::max(lo[c], std::min(hi[c], val));
+                    float ar_eff = 1.0f + ew * (ar_f - 1.0f);
+                    val = val + ar_eff * (clamped - val);
+                }
+                dstPx[c] = val;
+            }
         }
     }
 
@@ -284,7 +333,7 @@ static OfxPlugin gPlugin = {
     kOfxImageEffectPluginApiVersion,
     "org.unjello.rollingshutter",
     1,
-    1,
+    2,
     plugin_set_host,
     plugin_main_entry,
 };

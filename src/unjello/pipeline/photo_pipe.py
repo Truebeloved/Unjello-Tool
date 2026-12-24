@@ -37,7 +37,7 @@ class PhotoRepairOptions:
     keep_aspect: bool = False
     readout_ms_override: Optional[float] = None
     backend: str = "auto"  # 'auto' | 'cuda' | 'gpu_gl' | 'opencl' | 'cpu'
-    kernel: str = "antiring"  # 'antiring' | 'catmull_rom' | 'fast_cubic'
+    kernel: str = "adaptive_cubic"  # 'adaptive_cubic' | 'antiring' | 'mitchell' | 'catmull_rom' | 'fast_cubic'
     guide_lines: Optional[List[GuideLine]] = None
     burst_neighbor_path: Optional[Path] = None
     burst_delta_t_sec: float = 0.1

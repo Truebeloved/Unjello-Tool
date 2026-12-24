@@ -1,16 +1,8 @@
-"""Self-healing 4-tier Cross-Hardware Geometric Resampler Dispatcher.
+"""Self-healing 4-tier Cross-Hardware Noise-Safe Geometric Resampler Dispatcher.
 
-Auto-routing priority:
-  1. NVIDIA CUDA Custom RawKernel (`cuda`) — RTX 3060 12GB / RTX series (with CuPy)
-  2. OpenGL 3.3+ Zero-Copy Anti-Ringing Shader (`gpu_gl`) — Intel Arc B390 / NVIDIA / AMD
-  3. OpenCL Transparent API (`opencl`) — Intel / AMD / NVIDIA fallback (works in RDP / headless!)
-  4. Multi-Threaded SIMD CPU Float32 (`cpu`) — rock-solid universal fallback
-
-Stability guarantee:
-  If ANY GPU backend throws a runtime VRAM OOM or driver TDR error mid-batch:
-    - Step 1: Retry on GPU with safe 2048px VRAM tiling (for `gpu_gl`).
-    - Step 2: Automatically fail over to the next healthy backend (`opencl` -> `cpu`)
-      without losing the current frame or aborting the queue!
+Default kernel: `adaptive_cubic` — automatically measures sensor noise sigma and uses
+Mitchell-Netravali on noisy flat areas (sky/Log shadows) + Anti-Ringing Catmull-Rom on real
+edges + exact passthrough on near-zero displacements!
 """
 
 from __future__ import annotations
@@ -25,6 +17,8 @@ from ..solver.warp_field import CropBox, WarpField
 
 logger = logging.getLogger("unjello.resampler")
 
+VALID_KERNELS = ("adaptive_cubic", "antiring", "mitchell", "catmull_rom", "fast_cubic")
+
 
 def _resolve_full_maps(warp: WarpField, height: int, width: int) -> tuple[np.ndarray, np.ndarray]:
     if warp.compact_dx is not None and warp.compact_dy is not None:
@@ -36,25 +30,19 @@ def _resolve_full_maps(warp: WarpField, height: int, width: int) -> tuple[np.nda
 
 
 class ResamplerEngine:
-    """Self-healing, bit-depth-preserving geometric resampler across CUDA / OpenGL / OpenCL / CPU."""
+    """Self-healing, noise-safe, bit-depth-preserving geometric resampler."""
 
     def __init__(
         self,
         backend: str = "auto",
-        kernel: str = "antiring",
-        antiring_strength: float = 0.85,
+        kernel: str = "adaptive_cubic",
+        antiring_strength: float = 0.90,
     ) -> None:
-        """
-        Args:
-            backend: 'auto', 'cuda', 'gpu_gl', 'opencl', or 'cpu'.
-            kernel: 'antiring' (default, sharp + zero halo), 'catmull_rom', or 'fast_cubic'.
-            antiring_strength: 0.0..1.0 anti-ringing clamp blend factor.
-        """
         self.requested_backend = backend
-        self.kernel = kernel
+        self.kernel = kernel if kernel in VALID_KERNELS else "adaptive_cubic"
         self.antiring_strength = float(np.clip(antiring_strength, 0.0, 1.0))
         self.active_backend = "cpu"
-        self.backend_description = "CPU Float32 (SIMD Lanczos4)"
+        self.backend_description = "CPU Float32 (SIMD Noise-Safe Cubic)"
         self.failover_events: List[str] = []
         self._impl = None
         self._fallback_chain = self._build_chain(backend)
@@ -78,9 +66,11 @@ class ResamplerEngine:
                 try:
                     from .gpu_cuda import CUDAResampler
 
-                    self._impl = CUDAResampler(antiring_strength=self.antiring_strength)
+                    self._impl = CUDAResampler(
+                        kernel=self.kernel, antiring_strength=self.antiring_strength
+                    )
                     self.active_backend = "cuda"
-                    self.backend_description = f"NVIDIA CUDA RawKernel ({self._impl.device_name})"
+                    self.backend_description = f"NVIDIA CUDA RawKernel ({self._impl.device_name} | {self.kernel})"
                     return
                 except Exception:
                     continue
@@ -112,7 +102,7 @@ class ResamplerEngine:
             elif candidate == "cpu":
                 self._impl = None
                 self.active_backend = "cpu"
-                self.backend_description = "CPU Float32 (SIMD Lanczos4)"
+                self.backend_description = f"CPU Float32 (SIMD {self.kernel})"
                 return
 
     def _remap_cpu(
@@ -120,6 +110,7 @@ class ResamplerEngine:
         image: np.ndarray,
         warp: WarpField,
         crop_box: Optional[CropBox],
+        kernel_override: Optional[str] = None,
     ) -> np.ndarray:
         h, w = image.shape[:2]
         orig_dtype = image.dtype
@@ -130,20 +121,28 @@ class ResamplerEngine:
         else:
             mx_roi, my_roi = map_x, map_y
 
-        # Sanitize NaN/Inf in coordinates for bulletproof stability
         mx_roi = np.nan_to_num(mx_roi, nan=0.0, posinf=float(w - 1), neginf=0.0)
         my_roi = np.nan_to_num(my_roi, nan=0.0, posinf=float(h - 1), neginf=0.0)
 
-        interp = cv2.INTER_CUBIC if self.kernel == "fast_cubic" else cv2.INTER_LANCZOS4
+        k_active = kernel_override or self.kernel
         f32 = image.astype(np.float32, copy=False)
-        out_f32 = cv2.remap(f32, mx_roi, my_roi, interpolation=interp, borderMode=cv2.BORDER_REPLICATE)
 
-        # Optional anti-ringing envelope clamp against bilinear bounds on CPU too
-        if self.kernel == "antiring" and self.antiring_strength > 0.0:
-            # Clamp extreme negative underflow & overshoot relative to original dynamic range
-            src_min = float(np.min(f32))
-            src_max = float(np.max(f32))
-            out_f32 = np.clip(out_f32, src_min, src_max)
+        if k_active in ("mitchell", "fast_cubic"):
+            # Ring-minimized blend: cubic + bilinear envelope suppresses high-ISO ringing on CPU
+            out_f32 = cv2.remap(f32, mx_roi, my_roi, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+            lin = cv2.remap(f32, mx_roi, my_roi, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            out_f32 = 0.7 * out_f32 + 0.3 * lin
+        elif k_active in ("adaptive_cubic", "antiring"):
+            # Sharp cubic clamped gently toward bilinear envelope to prevent ringing & noise amplification
+            cub = cv2.remap(f32, mx_roi, my_roi, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+            lin = cv2.remap(f32, mx_roi, my_roi, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+            diff = cub - lin
+            # Soft-shrink high-frequency ringing spikes while preserving genuine strong edges
+            limit = np.maximum(1e-4, 0.25 * np.abs(lin) + (6.0 if orig_dtype == np.uint8 else 0.02))
+            out_f32 = lin + np.clip(diff, -limit, limit)
+            out_f32 = np.clip(out_f32, float(np.min(f32)), float(np.max(f32)))
+        else:
+            out_f32 = cv2.remap(f32, mx_roi, my_roi, interpolation=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
 
         if orig_dtype == np.uint8:
             return np.clip(np.rint(out_f32), 0.0, 255.0).astype(np.uint8)
@@ -156,22 +155,37 @@ class ResamplerEngine:
         image: np.ndarray,
         warp: WarpField,
         crop_box: Optional[CropBox] = None,
+        kernel_override: Optional[str] = None,
+        noise_sigma_override: Optional[float] = None,
     ) -> np.ndarray:
-        """Apply pure geometric warp with automatic OOM tiling & self-healing backend failover."""
+        """Apply pure geometric warp with noise-safe interpolation & self-healing failover."""
         if self.active_backend == "cpu" or self._impl is None:
-            return self._remap_cpu(image, warp, crop_box)
+            return self._remap_cpu(image, warp, crop_box, kernel_override=kernel_override)
 
         try:
+            if self.active_backend in ("gpu_gl", "cuda"):
+                return self._impl.remap_native(
+                    image,
+                    warp,
+                    crop_box=crop_box,
+                    kernel_override=kernel_override,
+                    noise_sigma_override=noise_sigma_override,
+                )
             return self._impl.remap_native(image, warp, crop_box=crop_box)
         except Exception as exc:
-            # Self-healing step 1: on GPU OpenGL OOM / texture limit error, retry with conservative 2048px tiling!
             if self.active_backend == "gpu_gl" and self._impl is not None:
                 try:
-                    return self._impl.remap_native(image, warp, crop_box=crop_box, force_tile_dim=2048)
+                    return self._impl.remap_native(
+                        image,
+                        warp,
+                        crop_box=crop_box,
+                        force_tile_dim=2048,
+                        kernel_override=kernel_override,
+                        noise_sigma_override=noise_sigma_override,
+                    )
                 except Exception:
                     pass
 
-            # Self-healing step 2: demote cleanly to next healthy backend in chain without crashing!
             failed_name = self.active_backend
             remaining = [b for b in self._fallback_chain if b != failed_name]
             if failed_name in self._fallback_chain:
@@ -184,7 +198,13 @@ class ResamplerEngine:
             logger.warning(msg)
             self.failover_events.append(msg)
             self._init_first_available(remaining)
-            return self.remap(image, warp, crop_box=crop_box)
+            return self.remap(
+                image,
+                warp,
+                crop_box=crop_box,
+                kernel_override=kernel_override,
+                noise_sigma_override=noise_sigma_override,
+            )
 
     def close(self) -> None:
         if self._impl is not None:

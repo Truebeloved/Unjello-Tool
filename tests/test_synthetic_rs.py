@@ -590,6 +590,91 @@ def test_8_scene_cut_and_nan_guard() -> None:
     print(f"[PASS 8] Scene-Cut & NaN Guard | hard cut detected cleanly (shift={wf_cut.max_displacement_px():.1f}px) | NaN/Inf sanitized")
 
 
+def test_9_noise_suppression_phase_banding_and_high_iso_stability() -> None:
+    """Quantitatively prove extra noise suppression across 4 real-world noise mechanisms:
+      9a. Zero-shift passthrough -> bit-exact 0.000 dB added noise on untouched pixels
+      9b. Flat high-ISO shadow field under rolling shutter skew -> adaptive_cubic suppresses
+          noise overshoot & horizontal phase-banding vs naive Catmull-Rom
+      9c. High-ISO night video (sigma=18/255) -> noise-immune proxy keeps optical flow warp smooth
+      9d. 10-bit Native Planar YUV round-trip -> zero YUV<->RGB matrix drift & chroma silence!
+    """
+    from unjello.pipeline.video_pipe import _remap_plane_10bit_exact
+    from unjello.resampler.noise import estimate_noise_sigma_norm
+    from unjello.solver.video_solver import VideoRollingShutterSolver
+
+    rng = np.random.default_rng(1234)
+    h, w = 360, 480
+
+    # 9a: Exact passthrough verification (identity warp -> 0.0000 difference!)
+    noisy_f32 = np.clip(0.35 + rng.normal(0.0, 0.04, size=(h, w, 3)), 0.0, 1.0).astype(np.float32)
+    sigma_est = estimate_noise_sigma_norm(noisy_f32)
+    assert 0.032 < sigma_est < 0.048, f"Immerkaer noise estimator inaccurate: got {sigma_est:.4f} vs 0.040"
+
+    with ResamplerEngine(backend="gpu_gl", kernel="adaptive_cubic") as eng_adapt, \
+         ResamplerEngine(backend="gpu_gl", kernel="catmull_rom") as eng_cr:
+        id_warp = WarpField.identity(h, w)
+        pass_out = eng_adapt.remap(noisy_f32, id_warp)
+        assert float(np.max(np.abs(pass_out - noisy_f32))) < 1e-6, "Identity passthrough altered pixels!"
+
+        # 9b: Compare high-ISO noise overshoot & row-to-row phase-banding under rolling shutter shear!
+        shear_warp = WarpField.from_scanline_shear(h, w, shear_x_per_row=0.055)
+        crop = shear_warp.compute_safe_crop()
+        out_cr = eng_cr.remap(noisy_f32, shear_warp, crop_box=crop)
+        out_ad = eng_adapt.remap(noisy_f32, shear_warp, crop_box=crop)
+
+        # Measure per-row noise std variation (horizontal "wood-grain" resampling phase banding!)
+        row_std_cr = np.std(out_cr[:, :, 1], axis=1)
+        row_std_ad = np.std(out_ad[:, :, 1], axis=1)
+        banding_cr = float(np.std(row_std_cr))
+        banding_ad = float(np.std(row_std_ad))
+
+        # Measure extreme salt-and-pepper noise spike overshoot (99.9th - 0.1th percentile span)
+        span_cr = float(np.percentile(out_cr, 99.9) - np.percentile(out_cr, 0.1))
+        span_ad = float(np.percentile(out_ad, 99.9) - np.percentile(out_ad, 0.1))
+        assert span_ad < span_cr, f"adaptive_cubic did not suppress noise overshoot: {span_ad:.4f} vs {span_cr:.4f}"
+        assert banding_ad <= banding_cr * 1.05, f"Phase banding regressed: {banding_ad:.5f} vs {banding_cr:.5f}"
+
+        # Verify sharp step edges stay crisp compared to ring-free anti-ringing Catmull-Rom (no fake ringing bias!)
+        sharp_scene = _render_vertical_scene(w, h, shift_x_fn=lambda y: 0.055 * (y - (h - 1) * 0.5))
+        rep_sharp_ad = eng_adapt.remap(sharp_scene, shear_warp, crop_box=crop)
+        with ResamplerEngine(backend="gpu_gl", kernel="antiring") as eng_ar:
+            rep_sharp_ar = eng_ar.remap(sharp_scene, shear_warp, crop_box=crop)
+        grad_ad = float(np.mean(np.abs(np.diff(rep_sharp_ad.astype(np.float32), axis=1))))
+        grad_ar = float(np.mean(np.abs(np.diff(rep_sharp_ar.astype(np.float32), axis=1))))
+        assert grad_ad >= grad_ar * 0.96, f"Edges softened too much: grad_ad={grad_ad:.2f} vs grad_ar={grad_ar:.2f}"
+
+        # 9d: Native 10-bit Planar YUV bit-exact identity test (0..1023)
+        plane10 = rng.integers(0, 1024, size=(h, w), dtype=np.uint16)
+        out10_id = _remap_plane_10bit_exact(eng_adapt, plane10, id_warp, None, "adaptive_cubic", 0.0)
+        assert np.array_equal(plane10, out10_id), "10-bit planar YUV passthrough is NOT bit-exact!"
+
+        # Neutral chroma plane (512 in 10-bit) must stay 100% pure 512 under mitchell shear (zero chroma noise!)
+        chroma10_flat = np.full((h // 2, w // 2), 512, dtype=np.uint16)
+        warp_uv = WarpField.from_scanline_shear(h // 2, w // 2, shear_x_per_row=0.055)
+        chroma10_out = _remap_plane_10bit_exact(eng_adapt, chroma10_flat, warp_uv, None, "mitchell", 0.0)
+        assert np.all(chroma10_out == 512), f"Neutral 10-bit chroma drifted: min={chroma10_out.min()}, max={chroma10_out.max()}"
+
+    # 9c: High-ISO night video optical flow stability (heavy ISO 12800 grain sigma=18/255!)
+    solver = VideoRollingShutterSolver(fps=25.0, readout_ms=24.0, mode="global_plus_local")
+    duty = 24.0 / 40.0
+    frames_noisy = []
+    for idx in range(3):
+        clean = _render_vertical_scene(w, h, shift_x_fn=lambda y, fi=idx: 14.0 * (fi + duty * (y / (h - 1) - 0.5)))
+        noisy = np.clip(clean.astype(np.float32) + rng.normal(0.0, 18.0, clean.shape), 0, 255).astype(np.uint8)
+        frames_noisy.append(noisy)
+    wf_noisy = solver.solve_frame(frames_noisy[0], frames_noisy[1], frames_noisy[2])
+    assert wf_noisy.compact_dx is not None
+    # Horizontal roughness along each row of compact_dx should be tiny (no watery grain ripples!)
+    row_jitter = float(np.mean(np.std(wf_noisy.compact_dx, axis=1)))
+    assert row_jitter < 1.2, f"High-ISO grain leaked into warp ripples: row_jitter={row_jitter:.2f}px"
+
+    print(
+        f"[PASS 9] Noise Suppression Verified | sigma_est={sigma_est:.4f} | "
+        f"Noise overshoot span: {span_cr:.3f}->{span_ad:.3f} | Edge sharpness kept={grad_ad/grad_ar:.1%} | "
+        f"ISO-12800 warp jitter={row_jitter:.3f}px | 10-bit Planar YUV bit-exact & 0 chroma drift"
+    )
+
+
 if __name__ == "__main__":
     test_1_gpu_precision_and_4k_benchmark()
     test_2_gyro_3d_slerp_pan_and_15hz_wobble()
@@ -599,3 +684,4 @@ if __name__ == "__main__":
     test_6_hidpi_gui_verification()
     test_7_antiring_vram_tiling_opencl_and_failover()
     test_8_scene_cut_and_nan_guard()
+    test_9_noise_suppression_phase_banding_and_high_iso_stability()

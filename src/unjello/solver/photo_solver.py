@@ -20,6 +20,7 @@ from typing import List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from ..resampler.noise import estimate_noise_sigma_norm
 from .onnx_engine import ONNXDisplacementModel
 from .warp_field import WarpField
 
@@ -63,6 +64,12 @@ class PhotoRollingShutterSolver:
             u8 = small
 
         gray = cv2.cvtColor(u8, cv2.COLOR_RGB2GRAY) if u8.ndim == 3 else u8
+        # Edge-preserving pre-denoise strictly on proxy so high-ISO grain never breaks LSD lines or burst flow
+        sigma = estimate_noise_sigma_norm(gray)
+        if sigma > 0.03:
+            gray = cv2.bilateralFilter(gray, d=5, sigmaColor=float(min(45.0, sigma * 500.0)), sigmaSpace=4.0)
+        elif sigma > 0.015:
+            gray = cv2.GaussianBlur(gray, (3, 3), sigmaX=0.8)
         return gray, scale
 
     def solve_burst(
