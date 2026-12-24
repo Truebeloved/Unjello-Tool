@@ -27,8 +27,8 @@
 
 3. **全显卡自动探测与硬件加速**
    - 启动即自动通过 Windows DXGI + OpenGL + CUDA + ONNX Runtime 探测本机所有显卡与加速能力：
-     - **NVIDIA 显卡（如 RTX 3060 12GB）**：自动优先启用 **CUDA / TensorRT + NVDEC/NVENC + GPU Shader 重采样**。
-     - **Intel 核显/独显（如 Intel Arc B390）**：自动启用 **OpenGL/Vulkan GPU Shader 重采样 + Intel QSV 10-bit 硬件编解码 + OpenVINO / DirectML**。
+     - **NVIDIA 显卡**：自动优先启用 **CUDA / TensorRT + NVDEC/NVENC + GPU Shader 重采样**。
+     - **Intel 核显/独显**：自动启用 **OpenGL/Vulkan GPU Shader 重采样 + Intel QSV 10-bit 硬件编解码 + OpenVINO / DirectML**。
      - **AMD / 其他显卡**：自动启用 **DirectML + OpenGL GPU Shader**，极端情况下平滑降级至 32-bit 浮点 CPU 兜底。
 
 4. **三合一形态：原生桌面工具 + CLI 命令行 + DaVinci OFX 插件**
@@ -47,10 +47,10 @@
 pip install -r requirements.txt
 pip install -e .
 
-# NVIDIA 显卡（例如 RTX 3060 12GB）推荐追加 CUDA / RAW 扩展：
+# NVIDIA 显卡推荐追加 CUDA / RAW 扩展：
 pip install -r requirements-cuda.txt
 
-# Intel Arc 核显（例如 Arc B390）或 AMD 显卡推荐追加 DirectML / RAW 扩展：
+# Intel Arc 核显 或 AMD 显卡推荐追加 DirectML / RAW 扩展：
 pip install -r requirements-intel.txt
 ```
 
