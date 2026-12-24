@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Dict, List, Optional
 
 
@@ -303,7 +304,18 @@ def _probe_onnx() -> tuple[bool, List[str]]:
 
 
 def find_ffmpeg_executable() -> Optional[str]:
-    """Resolve FFmpeg binary: prefer PATH, then bundled imageio-ffmpeg."""
+    """Resolve FFmpeg binary: prefer bundled exe when frozen, then PATH, then imageio-ffmpeg."""
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).parent
+        meipass = Path(getattr(sys, "_MEIPASS", exe_dir))
+        for cand in (
+            exe_dir / "ffmpeg.exe",
+            exe_dir / "bin" / "ffmpeg.exe",
+            meipass / "ffmpeg.exe",
+            meipass / "bin" / "ffmpeg.exe",
+        ):
+            if cand.exists():
+                return str(cand)
     sys_ffmpeg = shutil.which("ffmpeg")
     if sys_ffmpeg:
         return sys_ffmpeg

@@ -86,6 +86,23 @@ python -m unjello repair path/to/photo.jpg -o path/to/photo_unjello.jpg
 
 ---
 
+## 打包发布 Windows 独立免安装版 / 安装程序
+
+仓库已内置一键本地打包脚本与 GitHub Actions 自动构建发布流（[.github/workflows/release.yml](.github/workflows/release.yml)）：
+
+```powershell
+# 1. 一键生成独立免安装版（含 UnJello.exe + 内置 FFmpeg + 111 组相机库 + 达芬奇 OFX 插件）
+python scripts/build_release.py
+# 输出位于 release/UnJello-v0.3.1-win64-portable.zip（解压后双击 UnJello.exe 即可运行，无需 Python）
+
+# 2. （可选）使用 Inno Setup 6 生成标准 Windows Setup.exe 安装包
+iscc packaging/UnJello.iss
+```
+
+> **开源仓库发布建议**：建议将编译好的 `.zip / .exe` 安装包上传至 GitHub 仓库右侧的 **Releases** 页面（或推送 `v*` 标签自动触发 GitHub Actions 编译并发布），避免将大体积二进制直接写入 `.git` 历史拖慢克隆速度。
+
+---
+
 ## 编译 DaVinci Resolve OpenFX 插件（C++）
 
 `plugins/ofx/` 提供了自包含的 C++ OpenFX（OFX）标准插件源码，可直接在 Windows 下通过 CMake + MinGW-W64 / MSVC 编译为 `.ofx` 动态库：

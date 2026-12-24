@@ -105,6 +105,7 @@ class UnJelloApp(tk.Tk):
 
         self.title(f"{__app_name__} v{__version__} — 开源无损果冻效应修复工具")
         self.configure(bg="#F0F0F0")
+        self._apply_window_icon()
 
         # Scale default window cleanly to physical screen without overflowing
         sw = self.winfo_screenwidth()
@@ -162,6 +163,21 @@ class UnJelloApp(tk.Tk):
     def _s(self, px: int) -> int:
         """Scale a 96-DPI logical pixel value into crisp physical pixels."""
         return max(1, int(round(px * self.dpi_scale)))
+
+    def _apply_window_icon(self) -> None:
+        candidates = []
+        if getattr(sys, "frozen", False):
+            meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+            candidates.append(meipass / "assets" / "unjello.ico")
+            candidates.append(Path(sys.executable).parent / "assets" / "unjello.ico")
+        candidates.append(Path(__file__).resolve().parents[3] / "assets" / "unjello.ico")
+        for p in candidates:
+            if p.exists():
+                try:
+                    self.iconbitmap(default=str(p))
+                    return
+                except Exception:
+                    pass
 
     def _configure_classic_style(self) -> None:
         style = ttk.Style(self)

@@ -1,6 +1,5 @@
-# Core runtime (cross-vendor GPU via ModernGL + OpenCV + bundled FFmpeg)
+# Core runtime (cross-vendor GPU via ModernGL + OpenCV + bundled FFmpeg, zero SciPy bloat!)
 numpy>=1.26
-scipy>=1.11
 opencv-python-headless>=4.9
 Pillow>=10.0
 moderngl>=5.10

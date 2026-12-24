@@ -25,10 +25,99 @@ from pathlib import Path
 from typing import List, Optional
 
 import numpy as np
-from scipy.spatial.transform import Rotation, Slerp
 
 from ..hardware import find_ffmpeg_executable
 from .warp_field import CropBox, WarpField, intersect_crop_boxes
+
+
+# ---- Pure-NumPy exact SO(3) Quaternion & SLERP math (eliminates 85MB SciPy dependency!) ----
+
+def _rotvec_to_quat(rotvec: np.ndarray) -> np.ndarray:
+    """Convert rotation vectors (..., 3) to unit quaternions (..., 4) in [w, x, y, z] order."""
+    rv = np.asarray(rotvec, dtype=np.float64)
+    theta = np.linalg.norm(rv, axis=-1, keepdims=True)
+    half = 0.5 * theta
+    # Taylor-safe sinc: sin(half) / theta -> 0.5 - theta^2 / 48 as theta -> 0
+    small = theta < 1e-6
+    scale = np.where(small, 0.5 - (theta ** 2) / 48.0, np.sin(half) / np.where(small, 1.0, theta))
+    w = np.cos(half)
+    xyz = rv * scale
+    return np.concatenate([w, xyz], axis=-1)
+
+
+def _quat_mul(q1: np.ndarray, q2: np.ndarray) -> np.ndarray:
+    """Hamilton product of quaternions (..., 4) in [w, x, y, z] order."""
+    w1, x1, y1, z1 = q1[..., 0], q1[..., 1], q1[..., 2], q1[..., 3]
+    w2, x2, y2, z2 = q2[..., 0], q2[..., 1], q2[..., 2], q2[..., 3]
+    return np.stack(
+        [
+            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
+            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+        ],
+        axis=-1,
+    )
+
+
+def _quat_to_matrix(q: np.ndarray) -> np.ndarray:
+    """Convert unit quaternions (..., 4) [w, x, y, z] to 3x3 rotation matrices (..., 3, 3)."""
+    norm = np.maximum(1e-12, np.linalg.norm(q, axis=-1, keepdims=True))
+    qn = q / norm
+    w, x, y, z = qn[..., 0], qn[..., 1], qn[..., 2], qn[..., 3]
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    wx, wy, wz = w * x, w * y, w * z
+    r00 = 1.0 - 2.0 * (yy + zz)
+    r01 = 2.0 * (xy - wz)
+    r02 = 2.0 * (xz + wy)
+    r10 = 2.0 * (xy + wz)
+    r11 = 1.0 - 2.0 * (xx + zz)
+    r12 = 2.0 * (yz - wx)
+    r20 = 2.0 * (xz - wy)
+    r21 = 2.0 * (yz + wx)
+    r22 = 1.0 - 2.0 * (xx + yy)
+    return np.stack(
+        [
+            np.stack([r00, r01, r02], axis=-1),
+            np.stack([r10, r11, r12], axis=-1),
+            np.stack([r20, r21, r22], axis=-1),
+        ],
+        axis=-2,
+    )
+
+
+class _QuatSlerp:
+    """Vectorized exact Spherical Linear Interpolation (SLERP) over timestamped unit quaternions."""
+
+    def __init__(self, timestamps: np.ndarray, quats_wxyz: np.ndarray) -> None:
+        self.ts = np.asarray(timestamps, dtype=np.float64)
+        self.quats = np.asarray(quats_wxyz, dtype=np.float64)
+
+    def eval_matrices(self, query_t: np.ndarray) -> np.ndarray:
+        tq = np.clip(np.asarray(query_t, dtype=np.float64), self.ts[0], self.ts[-1])
+        idx = np.searchsorted(self.ts, tq, side="right") - 1
+        idx = np.clip(idx, 0, len(self.ts) - 2)
+
+        t0 = self.ts[idx]
+        t1 = self.ts[idx + 1]
+        alpha = ((tq - t0) / np.maximum(1e-12, t1 - t0))[:, None]
+
+        q0 = self.quats[idx]
+        q1 = self.quats[idx + 1]
+        dot = np.sum(q0 * q1, axis=-1, keepdims=True)
+        # Shortest-arc sign alignment
+        q1 = np.where(dot < 0.0, -q1, q1)
+        dot = np.clip(np.abs(dot), 0.0, 1.0)
+
+        # SLERP with linear-normalized fallback for near-identical orientations
+        omega = np.arccos(dot)
+        sin_o = np.sin(omega)
+        near = sin_o < 1e-6
+        w0 = np.where(near, 1.0 - alpha, np.sin((1.0 - alpha) * omega) / np.where(near, 1.0, sin_o))
+        w1 = np.where(near, alpha, np.sin(alpha * omega) / np.where(near, 1.0, sin_o))
+        q_interp = w0 * q0 + w1 * q1
+        return _quat_to_matrix(q_interp)
 
 
 @dataclass
@@ -211,23 +300,23 @@ class GyroRollingShutterSolver:
         self._ts = self.track.timestamps_sec + self.time_offset_sec
         self._slerp = self._integrate_trajectory()
 
-    def _integrate_trajectory(self) -> Slerp:
+    def _integrate_trajectory(self) -> _QuatSlerp:
         ts = self._ts
         om = self.track.omega_rad_s * self.axis_signs[None, :]
         n = len(ts)
-        # Incremental SO(3) integration via trapezoidal midpoint rule
         dt = np.diff(ts)
         omega_mid = 0.5 * (om[:-1] + om[1:])
-        d_rot = Rotation.from_rotvec(omega_mid * dt[:, None]).as_matrix()  # (N-1, 3, 3)
+        dq = _rotvec_to_quat(omega_mid * dt[:, None])  # (N-1, 4)
 
-        mats = np.empty((n, 3, 3), dtype=np.float64)
-        mats[0] = np.eye(3, dtype=np.float64)
-        cur = np.eye(3, dtype=np.float64)
+        quats = np.empty((n, 4), dtype=np.float64)
+        cur = np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        quats[0] = cur
         for i in range(n - 1):
-            cur = cur @ d_rot[i]
-            mats[i + 1] = cur
+            cur = _quat_mul(cur, dq[i])
+            cur /= max(1e-12, float(np.linalg.norm(cur)))
+            quats[i + 1] = cur
 
-        return Slerp(ts, Rotation.from_matrix(mats))
+        return _QuatSlerp(ts, quats)
 
     def _eval_relative_rotations(self, frame_center_time_sec: float, rows_t: np.ndarray) -> np.ndarray:
         """Compute exact dR(y) = R_c2w(t_y)^T @ R_c2w(t_center) for every requested scanline time."""
@@ -235,8 +324,8 @@ class GyroRollingShutterSolver:
         tc = float(np.clip(frame_center_time_sec, t_min, t_max))
         tr = np.clip(rows_t, t_min, t_max)
 
-        r_center = self._slerp([tc]).as_matrix()[0]   # (3, 3)
-        r_rows = self._slerp(tr).as_matrix()           # (M, 3, 3)
+        r_center = self._slerp.eval_matrices(np.array([tc]))[0]  # (3, 3)
+        r_rows = self._slerp.eval_matrices(tr)                   # (M, 3, 3)
         # d_rs = R_c2w(t_y)^T * R_c2w(t_center) * d_gs
         return np.einsum("mji,jk->mik", r_rows, r_center)
 

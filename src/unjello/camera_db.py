@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -43,10 +44,17 @@ class CameraDatabase:
 
     def __init__(self, db_path: Optional[Path] = None, custom_db_path: Optional[Path] = None) -> None:
         if db_path is None:
-            candidates = [
-                Path(__file__).resolve().parents[2] / "data" / "camera_readout_db.json",
-                Path.cwd() / "data" / "camera_readout_db.json",
-            ]
+            candidates = []
+            if getattr(sys, "frozen", False):
+                meipass = Path(getattr(sys, "_MEIPASS", Path(sys.executable).parent))
+                candidates.append(meipass / "data" / "camera_readout_db.json")
+                candidates.append(Path(sys.executable).parent / "data" / "camera_readout_db.json")
+            candidates.extend(
+                [
+                    Path(__file__).resolve().parents[2] / "data" / "camera_readout_db.json",
+                    Path.cwd() / "data" / "camera_readout_db.json",
+                ]
+            )
             for c in candidates:
                 if c.exists():
                     db_path = c
