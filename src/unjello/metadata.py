@@ -251,6 +251,25 @@ def _bit_depth_from_pix_fmt(pix_fmt: str) -> int:
     return 8
 
 
+def _parse_rotation_from_ffmpeg_info(info: str) -> float:
+    """Parse stream Display Matrix / legacy rotate angle across FFmpeg 4..9 output formats.
+
+    Matches both FFmpeg <=7 (`displaymatrix: rotation of 90.00 degrees`) and
+    FFmpeg 8/9+ (`Side data: Display Matrix: rotation of 90.00 degrees`).
+    """
+    m_dm = re.search(
+        r"display\s*matrix\s*:\s*rotation\s+of\s+([-+]?\d+(?:\.\d+)?)\s+degrees",
+        info,
+        re.IGNORECASE,
+    )
+    if m_dm:
+        return float(m_dm.group(1))
+    m_rot = re.search(r"(?im)^\s*rotate\s*:\s*([-+]?\d+(?:\.\d+)?)\s*$", info)
+    if m_rot:
+        return float(m_rot.group(1))
+    return 0.0
+
+
 def probe_video(path: Path, db: Optional[CameraDatabase] = None) -> VideoMetadata:
     """Inspect video stream, Log/Color tags, bit depth, gyro metadata, and sensor readout time."""
     db = db or CameraDatabase()
@@ -330,14 +349,8 @@ def probe_video(path: Path, db: Optional[CameraDatabase] = None) -> VideoMetadat
                     elif any(k in tok for k in ("bt709", "bt2020", "smpte")):
                         meta.color_space = tok
 
-        # Parse Display Matrix / legacy stream rotation (critical for vertical phone / portrait videos!)
-        m_dm = re.search(r"displaymatrix:\s*rotation\s+of\s+([-+]?\d+(?:\.\d+)?)\s+degrees", info, re.IGNORECASE)
-        if m_dm:
-            meta.rotation_deg = float(m_dm.group(1))
-        else:
-            m_rot = re.search(r"(?im)^\s*rotate\s*:\s*([-+]?\d+(?:\.\d+)?)\s*$", info)
-            if m_rot:
-                meta.rotation_deg = float(m_rot.group(1))
+        # Parse Display Matrix / legacy stream rotation (compatible with FFmpeg 4..9+)
+        meta.rotation_deg = _parse_rotation_from_ffmpeg_info(info)
 
         meta.has_audio = bool(re.search(r"Stream #\d+:\d+[^\n]*Audio:", info))
         meta.log_profile = _infer_log_profile(info, meta.color_transfer, meta.color_primaries, meta.pix_fmt)

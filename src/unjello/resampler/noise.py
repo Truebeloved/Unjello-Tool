@@ -4,12 +4,20 @@ from __future__ import annotations
 
 import math
 
+from typing import Optional
+
 import cv2
 import numpy as np
 
 
-def estimate_noise_sigma_norm(image: np.ndarray) -> float:
+def estimate_noise_sigma_norm(image: np.ndarray, bit_depth: Optional[int] = None) -> float:
     """Estimate normalized per-pixel sensor noise std in [0.0, 1.0] via Immerkaer's Laplacian MAD.
+
+    Args:
+        image: 2D grayscale/luma plane or 3-channel RGB image (uint8, uint16, or float32).
+        bit_depth: Explicit bit depth (e.g. 8, 10, 12, 16) for integer arrays so 10-bit/12-bit
+            planar YUV packed in uint16 is always normalized by 1/1023 or 1/4095 rather than
+            heuristically guessed from peak pixel value.
 
     Runs in < 0.3 ms even on 4K / 45MP images by analyzing a deterministic stride subsample.
     Never modifies the input image.
@@ -24,12 +32,21 @@ def estimate_noise_sigma_norm(image: np.ndarray) -> float:
     else:
         plane = sub
 
-    if plane.dtype == np.uint8:
+    if bit_depth is not None and bit_depth > 0 and np.issubdtype(plane.dtype, np.integer):
+        max_val = float((1 << int(bit_depth)) - 1)
+        f = plane.astype(np.float32) * (1.0 / max_val)
+    elif plane.dtype == np.uint8:
         f = plane.astype(np.float32) * (1.0 / 255.0)
     elif plane.dtype == np.uint16:
-        # Handle both full-scale 16-bit (0..65535) and 10-bit-in-uint16 (0..1023)
+        # Fallback heuristic when caller didn't pass bit_depth explicitly:
+        # handle 10-bit (0..1023), 12-bit (0..4095), and full-scale 16-bit (0..65535)
         pmax = float(np.max(plane))
-        scale = (1.0 / 1023.0) if (0.0 < pmax <= 1023.0) else (1.0 / 65535.0)
+        if 0.0 < pmax <= 1023.0:
+            scale = 1.0 / 1023.0
+        elif 1023.0 < pmax <= 4095.0:
+            scale = 1.0 / 4095.0
+        else:
+            scale = 1.0 / 65535.0
         f = plane.astype(np.float32) * scale
     else:
         f = plane.astype(np.float32)

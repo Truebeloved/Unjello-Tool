@@ -851,46 +851,96 @@ def test_10_real_lossless_ffv1_hevc_qsv_and_dng_readback() -> None:
 
 
 def test_11_portrait_rotation_strict_crop_cache_and_gpmf_orin() -> None:
-    """Verify fixes for P0-1 (90° portrait display matrix), P0-2 (GPMF ORIN + gyro FOV/axes/k1),
-    P1-4 (no dangling id() cache reuse), and P1-5 (strict 100% zero out-of-bounds crop)."""
+    """Verify:
+      11a. Portrait Display Matrix parsing across FFmpeg 7 & FFmpeg 9+ (`Display Matrix:`) AND
+           signed pixel-orientation preservation (+90° & -90° decoded with autorotate in MP4 & MKV)
+      11b. Strong-ref frame cache stress test (no CPython id() reuse collisions)
+      11c. Strict 100% safe crop guarantees zero out-of-bounds pixels on all frames
+      11d. GPMF ORIN truth-table (`ZXY`, `yXZ`, `xzy`, `zXy`) + full end-to-end FFmpeg gpmd KLV
+           extraction with nested DEVC/STRM isolation, ORIN remapping & non-uniform STMP timestamps
+      11e. Explicit bit-depth noise estimation for 10-bit, 12-bit (no 16x underestimation), and dark 16-bit
+    """
+    from unjello.metadata import _parse_rotation_from_ffmpeg_info
+    from unjello.resampler.noise import estimate_noise_sigma_norm
+    from unjello.solver.gyro_solver import _parse_gpmf_blob, try_extract_embedded_gpmf_gyro
     from unjello.solver.video_solver import VideoRollingShutterSolver
 
     ffmpeg_exe = find_ffmpeg_executable()
     assert ffmpeg_exe is not None
 
+    # 11a-1: FFmpeg 7 & FFmpeg 9+ Display Matrix string parser compatibility
+    assert abs(_parse_rotation_from_ffmpeg_info("displaymatrix: rotation of 90.00 degrees") - 90.0) < 1e-6
+    assert abs(_parse_rotation_from_ffmpeg_info("Side data:\n  Display Matrix: rotation of 90.00 degrees") - 90.0) < 1e-6
+    assert abs(_parse_rotation_from_ffmpeg_info("Side data: Display Matrix: rotation of -90.00 degrees") - (-90.0)) < 1e-6
+    assert abs(_parse_rotation_from_ffmpeg_info("    rotate          : 270\n") - 270.0) < 1e-6
+
+    def _decode_autorotated_frame(video_p: Path) -> np.ndarray:
+        """Decode frame 0 WITH default FFmpeg autorotate (matching real players) to verify visual orientation."""
+        m = probe_video(video_p)
+        aw, ah = (m.height, m.width) if abs(abs(m.rotation_deg) - 90.0) < 1.0 else (m.width, m.height)
+        raw = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-i", str(video_p), "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1"],
+            capture_output=True, check=True,
+        ).stdout
+        return np.frombuffer(raw, dtype=np.uint8).reshape((ah, aw, 3))
+
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
-        # 11a: Vertical phone video (encoded 320x180 + Display Matrix rotation 90°)
-        rot_mp4 = tmp_dir / "phone_vertical_90.mp4"
-        subprocess.run(
-            [
-                ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
-                "-noautorotate", "-display_rotation:v:0", "90",
-                "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=25:duration=0.32",
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", str(rot_mp4),
-            ],
-            check=True,
-        )
-        m_in = probe_video(rot_mp4)
-        assert abs(m_in.rotation_deg - 90.0) < 0.1, f"probe_video missed 90° rotation! got {m_in.rotation_deg}"
+        # Asymmetric 4-corner color marker (320x180 encoded landscape): red TL, green TR, blue BL, yellow BR
+        marker = np.full((180, 320, 3), 40, dtype=np.uint8)
+        marker[0:70, 0:110] = (230, 20, 20)
+        marker[0:70, 210:320] = (20, 230, 20)
+        marker[110:180, 0:110] = (20, 20, 230)
+        marker[110:180, 210:320] = (230, 230, 20)
 
-        for codec_mode, out_name in (("same", "out_same.mp4"), ("ffv1_lossless", "out_ffv1.mkv")):
-            out_p = tmp_dir / out_name
-            res = repair_video(
-                rot_mp4,
-                output_path=out_p,
-                options=VideoRepairOptions(readout_ms_override=12.0, output_master_codec=codec_mode),
+        for rot_deg in (90.0, -90.0):
+            rot_mp4 = tmp_dir / f"phone_vertical_{int(rot_deg)}.mp4"
+            p_mk = subprocess.Popen(
+                [
+                    ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+                    "-noautorotate", "-display_rotation:v:0", f"{rot_deg:g}",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "320x180", "-r", "25", "-i", "pipe:0",
+                    "-c:v", "libx264", "-crf", "10", "-pix_fmt", "yuv420p", str(rot_mp4),
+                ],
+                stdin=subprocess.PIPE,
             )
-            m_out = probe_video(out_p)
-            assert abs(m_out.rotation_deg - 90.0) < 0.1, (
-                f"{codec_mode} dropped Display Matrix 90° rotation! got {m_out.rotation_deg}"
-            )
-            assert m_out.width > m_out.height, "Encoded sensor orientation should stay landscape + Display Matrix 90°"
-            assert abs(res.rotation_deg_preserved - 90.0) < 0.1
+            assert p_mk.stdin is not None
+            for _ in range(4):
+                p_mk.stdin.write(marker.tobytes())
+            p_mk.stdin.close()
+            assert p_mk.wait(timeout=20) == 0
 
-    # 11b: P1-4 Dangling id() cache stress test (rapidly create/destroy identical-shape distinct frames)
+            m_in = probe_video(rot_mp4)
+            assert abs(m_in.rotation_deg - rot_deg) < 0.1, f"probe_video missed {rot_deg}° rotation! got {m_in.rotation_deg}"
+            src_view = _decode_autorotated_frame(rot_mp4)
+            assert src_view.shape[0] > src_view.shape[1]
+
+            for codec_mode, ext in (("same", "mp4"), ("ffv1_lossless", "mkv")):
+                out_p = tmp_dir / f"out_{int(rot_deg)}_{codec_mode}.{ext}"
+                res = repair_video(
+                    rot_mp4,
+                    output_path=out_p,
+                    options=VideoRepairOptions(readout_ms_override=12.0, auto_crop=False, output_master_codec=codec_mode),
+                )
+                m_out = probe_video(out_p)
+                assert abs(m_out.rotation_deg - rot_deg) < 0.1, (
+                    f"{codec_mode} dropped/flipped {rot_deg}° Display Matrix! got {m_out.rotation_deg}"
+                )
+                assert m_out.width > m_out.height
+                assert abs(res.rotation_deg_preserved - rot_deg) < 0.1
+
+                # Verify DECODED player-facing visual orientation matches source in all 4 corners!
+                out_view = _decode_autorotated_frame(out_p)
+                assert out_view.shape == src_view.shape, f"Autorotated shape mismatch: {out_view.shape} vs {src_view.shape}"
+                for cy, cx in ((20, 20), (20, -20), (-20, 20), (-20, -20)):
+                    diff = float(np.max(np.abs(out_view[cy, cx].astype(np.int32) - src_view[cy, cx].astype(np.int32))))
+                    assert diff < 25.0, (
+                        f"Autorotated corner ({cy},{cx}) mismatched for {rot_deg}° {codec_mode}: "
+                        f"out={out_view[cy, cx]} vs src={src_view[cy, cx]}"
+                    )
+
+    # 11b: Strong-ref frame cache stress test (rapidly create/destroy identical-shape distinct frames)
     solver = VideoRollingShutterSolver(fps=25.0, readout_ms=24.0)
-    f_prev = np.zeros((128, 160, 3), dtype=np.uint8)
     for step in range(25):
         f_cur = np.full((128, 160, 3), (step * 9) % 250, dtype=np.uint8)
         g_cur = solver._to_gray_proxy(f_cur)
@@ -898,9 +948,8 @@ def test_11_portrait_rotation_strict_crop_cache_and_gpmf_orin() -> None:
         assert abs(float(np.mean(g_cur)) - expected_val) < 2.0, (
             f"Stale frame cache collision at step {step}: got mean {np.mean(g_cur):.1f} vs {expected_val}"
         )
-        f_prev = f_cur
 
-    # 11c: P1-5 Strict 100% safe crop guarantees ZERO out-of-bounds pixels on ALL frames
+    # 11c: Strict 100% safe crop guarantees ZERO out-of-bounds pixels on ALL frames
     h, w = 240, 320
     warps = [WarpField.from_scanline_shear(h, w, shear_x_per_row=s) for s in (0.0, 0.02, 0.05, 0.14, -0.10, 0.01)]
     from unjello.solver.warp_field import intersect_crop_boxes
@@ -911,22 +960,112 @@ def test_11_portrait_rotation_strict_crop_cache_and_gpmf_orin() -> None:
         assert float(np.min(sub_x)) >= -1e-4 and float(np.max(sub_x)) <= (w - 1) + 1e-4
         assert float(np.min(sub_y)) >= -1e-4 and float(np.max(sub_y)) <= (h - 1) + 1e-4
 
-    # 11d: P0-2 GPMF ORIN parser & Gyro custom axis_order + lens_k1 radial distortion smoke check
-    perm, signs = _parse_gpmf_orin("yXZ")
-    assert perm == (1, 0, 2) and signs == (-1.0, 1.0, 1.0)
-    track = GyroTrack(
-        timestamps_sec=np.linspace(0.0, 1.0, 100),
-        omega_rad_s=np.tile([0.0, 0.5, 0.0], (100, 1)),
+    # 11d: GPMF ORIN truth-table + TRUE end-to-end FFmpeg gpmd KLV container extraction test!
+    # Official GPMF ORIN = input channel orientation -> canonical[out_i] = raw[src_idx[out_i]] * signs[out_i]
+    orin_truth_table = [
+        ("ZXY", (1, 2, 0), (1.0, 1.0, 1.0)),    # GoPro standard: raw=[+Z,+X,+Y] -> X=+r1, Y=+r2, Z=+r0
+        ("yXZ", (1, 0, 2), (1.0, -1.0, 1.0)),   # raw=[-Y,+X,+Z] -> X=+r1, Y=-r0, Z=+r2
+        ("xzy", (0, 2, 1), (-1.0, -1.0, -1.0)), # raw=[-X,-Z,-Y] -> X=-r0, Y=-r2, Z=-r1
+        ("zXy", (1, 2, 0), (1.0, -1.0, -1.0)),  # raw=[-Z,+X,-Y] -> X=+r1, Y=-r2, Z=-r0
+    ]
+    for code, exp_idx, exp_signs in orin_truth_table:
+        got_idx, got_signs = _parse_gpmf_orin(code)
+        assert got_idx == exp_idx and got_signs == exp_signs, (
+            f"GPMF ORIN '{code}' mismatch: got ({got_idx}, {got_signs}), expected ({exp_idx}, {exp_signs})"
+        )
+
+    def _klv(fourcc: bytes, dtype: bytes, ssz: int, rep: int, payload: bytes) -> bytes:
+        pad = (-len(payload)) & 3
+        return fourcc + dtype + struct.pack(">BH", ssz, rep) + payload + (b"\x00" * pad)
+
+    def _container(fourcc: bytes, inner: bytes) -> bytes:
+        return fourcc + b"\x00" + struct.pack(">BH", 4, len(inner) // 4) + inner
+
+    # Build realistic nested GPMF payload:
+    #   DEVC -> [STRM(ACCL with SCAL=418, ORIN=XYZ), STRM(GYRO pkt0..pkt2 with ORIN=ZXY, SCAL=1000, non-uniform STMP)]
+    accl_strm = _container(
+        b"STRM",
+        _klv(b"STMP", b"J", 8, 1, struct.pack(">Q", 500_000))
+        + _klv(b"ORIN", b"c", 1, 3, b"XYZ")
+        + _klv(b"SCAL", b"s", 2, 1, struct.pack(">h", 418))
+        + _klv(b"ACCL", b"s", 6, 2, struct.pack(">hhh", 10, 20, 418) * 2),
     )
+    # Canonical target omega = (X=+0.10, Y=-0.20, Z=+0.30) rad/s; with SCAL=1000 & ORIN="ZXY" (raw=[+Z,+X,+Y]):
+    raw_zxy = struct.pack(">hhh", 300, 100, -200)
+    gyro_strms = b""
+    # Non-uniform STMP anchors: 1.00s, 1.10s (dt=0.10s), 1.30s (dt=0.20s) -> relative [0.0, 0.10, 0.30]
+    for stmp_us in (1_000_000, 1_100_000, 1_300_000):
+        gyro_strms += _container(
+            b"STRM",
+            _klv(b"STMP", b"J", 8, 1, struct.pack(">Q", stmp_us))
+            + _klv(b"ORIN", b"c", 1, 3, b"ZXY")
+            + _klv(b"SCAL", b"s", 2, 1, struct.pack(">h", 1000))
+            + _klv(b"GYRO", b"s", 6, 2, raw_zxy * 2),
+        )
+    gpmf_blob = _container(b"DEVC", accl_strm + gyro_strms)
+
+    # Mux real gpmd data stream into a real .mov container and extract end-to-end via try_extract_embedded_gpmf_gyro()
+    with tempfile.TemporaryDirectory() as tmp_g:
+        tmp_gd = Path(tmp_g)
+        gbin = tmp_gd / "gpmf.bin"
+        gbin.write_bytes(gpmf_blob)
+        gmov = tmp_gd / "gopro_sim.mov"
+        subprocess.run(
+            [
+                ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=64x64:d=0.5:r=25",
+                "-f", "data", "-i", str(gbin),
+                "-map", "0:v", "-map", "1:d",
+                "-c:v", "libx264", "-c:d", "copy", "-tag:d", "gpmd", str(gmov),
+            ],
+            check=True,
+        )
+        e2e_track = try_extract_embedded_gpmf_gyro(gmov, duration_sec=0.5)
+        assert e2e_track is not None and "STMP+ORIN" in e2e_track.source_name, f"GPMF E2E failed: {e2e_track}"
+        assert len(e2e_track.timestamps_sec) == 6
+        # Verify ORIN=ZXY mapped raw=[+300, +100, -200]/1000 -> canonical [+0.1, -0.2, +0.3] (NOT ACCL SCAL=418!)
+        assert np.allclose(e2e_track.omega_rad_s, [0.1, -0.2, 0.3], atol=1e-6), f"Wrong ORIN mapping: {e2e_track.omega_rad_s[0]}"
+        # Verify non-uniform STMP timestamps (pkt0 starts at 0.00, pkt1 at 0.10, pkt2 at 0.30)
+        assert np.allclose(e2e_track.timestamps_sec[[0, 2, 4]], [0.0, 0.10, 0.30], atol=1e-6), (
+            f"Non-uniform STMP timestamps wrong: {e2e_track.timestamps_sec}"
+        )
+
+    # Verify negative-sign mixed ORIN="zXy" (raw=[-Z, +X, -Y]): raw=[-300, +100, +200]/1000 -> canonical [+0.1, -0.2, +0.3]
+    zxy_neg_blob = _container(
+        b"DEVC",
+        _container(
+            b"STRM",
+            _klv(b"STMP", b"J", 8, 1, struct.pack(">Q", 100_000))
+            + _klv(b"ORIN", b"c", 1, 3, b"zXy")
+            + _klv(b"SCAL", b"s", 2, 1, struct.pack(">h", 1000))
+            + _klv(b"GYRO", b"s", 6, 4, struct.pack(">hhh", -300, 100, 200) * 4),
+        ),
+    )
+    zxy_neg_track = _parse_gpmf_blob(zxy_neg_blob, duration_sec=0.2, source_name="sim_zXy")
+    assert zxy_neg_track is not None and np.allclose(zxy_neg_track.omega_rad_s, [0.1, -0.2, 0.3], atol=1e-6)
+
+    # Gyro custom axis_order + lens_k1 radial distortion smoke check
     gs = GyroRollingShutterSolver(
-        track, readout_ms=20.0, focal_length_px=260.0, axis_order="yxz", axis_signs=(-1.0, 1.0, 1.0), lens_k1=-0.12
+        e2e_track, readout_ms=20.0, focal_length_px=260.0, axis_order="yxz", axis_signs=(-1.0, 1.0, 1.0), lens_k1=-0.12
     )
-    wf_g = gs.solve_frame(0.5, 240, 320)
+    wf_g = gs.solve_frame(0.15, 240, 320)
     assert wf_g.compact_dx is not None and np.all(np.isfinite(wf_g.compact_dx))
 
+    # 11e: 12-bit noise estimation accuracy (no 16x underestimation!) + explicit bit_depth on dark 16-bit
+    rng_n = np.random.default_rng(99)
+    plane12 = np.clip(2048.0 + rng_n.normal(0.0, 0.04 * 4095.0, size=(240, 320)), 0, 4095).astype(np.uint16)
+    assert int(np.max(plane12)) > 1023
+    sig12_explicit = estimate_noise_sigma_norm(plane12, bit_depth=12)
+    sig12_auto = estimate_noise_sigma_norm(plane12)
+    assert 0.032 < sig12_explicit < 0.048, f"12-bit explicit noise sigma wrong: {sig12_explicit:.5f} (expected ~0.040)"
+    assert 0.032 < sig12_auto < 0.048, f"12-bit auto noise sigma wrong: {sig12_auto:.5f} (expected ~0.040)"
+    dark16 = np.clip(500.0 + rng_n.normal(0.0, 0.004 * 65535.0, size=(240, 320)), 0, 1000).astype(np.uint16)
+    sig16_dark = estimate_noise_sigma_norm(dark16, bit_depth=16)
+    assert 0.002 < sig16_dark < 0.006, f"Dark 16-bit explicit noise sigma wrong: {sig16_dark:.5f} (expected ~0.004)"
+
     print(
-        "[PASS 11] Portrait 90° Display Matrix (MP4+MKV) | Strong-Ref Frame Cache | "
-        "Strict 100% Zero-OOB Crop | GPMF ORIN + Gyro FOV/Axes/Distortion OK"
+        f"[PASS 11] Portrait +-90° Display Matrix (FFmpeg7/9 + 4-corner autorotate OK) | Strong-Ref Cache | "
+        f"Strict 100% Crop | E2E GPMF gpmd ORIN(ZXY/zXy)+STMP OK | 12-bit sigma={sig12_explicit:.4f} OK"
     )
 
 

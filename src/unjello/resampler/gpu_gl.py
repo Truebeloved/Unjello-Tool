@@ -442,7 +442,7 @@ class ModernGLResampler:
         if noise_sigma_override is not None:
             noise_sigma = float(noise_sigma_override)
         elif k_active == "adaptive_cubic":
-            noise_sigma = estimate_noise_sigma_norm(img)
+            noise_sigma = estimate_noise_sigma_norm(img, bit_depth=16 if orig_dtype == np.uint16 else None)
         else:
             noise_sigma = 0.0
 

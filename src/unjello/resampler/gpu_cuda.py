@@ -219,7 +219,7 @@ class CUDAResampler:
         sigma_norm = (
             float(noise_sigma_override)
             if noise_sigma_override is not None
-            else (estimate_noise_sigma_norm(image) if k_mode == 0 else 0.0)
+            else (estimate_noise_sigma_norm(image, bit_depth=16 if orig_dtype == np.uint16 else None) if k_mode == 0 else 0.0)
         )
         scale_val = 255.0 if orig_dtype == np.uint8 else (65535.0 if orig_dtype == np.uint16 else 1.0)
         sigma_val = max(0.004 * scale_val, sigma_norm * scale_val)

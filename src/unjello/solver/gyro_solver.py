@@ -203,13 +203,152 @@ def load_gyro_sidecar(path: Path) -> GyroTrack:
 
 
 def _parse_gpmf_orin(orin_str: str) -> tuple[tuple[int, int, int], tuple[float, float, float]]:
-    """Parse 3-character GoPro GPMF ORIN orientation code (e.g. 'ZXY', 'yXZ') into (perm, signs)."""
-    axis_idx = {"x": 0, "y": 1, "z": 2}
-    if len(orin_str) != 3 or any(ch.lower() not in axis_idx for ch in orin_str):
+    """Parse 3-character GoPro GPMF ORIN ('input channel data orientation') into (src_idx, signs).
+
+    In GPMF (`GPMF_common.h`), `orin_str[ch]` describes which canonical axis (+/-X, +/-Y, +/-Z)
+    is carried in raw channel `ch` (uppercase = positive, lowercase = negative).
+    Returns `(src_idx, signs)` so canonical `(X, Y, Z)` is computed as:
+        canonical[out_i] = raw[src_idx[out_i]] * signs[out_i]
+    Example: GoPro `ORIN="ZXY"` means raw=[+Z, +X, +Y], so:
+        X = +raw[1], Y = +raw[2], Z = +raw[0]  ->  src_idx=(1, 2, 0), signs=(+1, +1, +1).
+    Example: `ORIN="yXZ"` means raw=[-Y, +X, +Z], so:
+        X = +raw[1], Y = -raw[0], Z = +raw[2]  ->  src_idx=(1, 0, 2), signs=(+1, -1, +1).
+    """
+    if len(orin_str) != 3:
         return (0, 1, 2), (1.0, 1.0, 1.0)
-    perm = tuple(axis_idx[ch.lower()] for ch in orin_str)
-    signs = tuple(1.0 if ch.isupper() else -1.0 for ch in orin_str)
-    return perm, signs  # type: ignore
+    lower = orin_str.lower()
+    if set(lower) != {"x", "y", "z"}:
+        return (0, 1, 2), (1.0, 1.0, 1.0)
+    src_idx: List[int] = []
+    signs: List[float] = []
+    for target_axis in ("x", "y", "z"):
+        raw_ch = lower.index(target_axis)
+        src_idx.append(raw_ch)
+        signs.append(1.0 if orin_str[raw_ch].isupper() else -1.0)
+    return (src_idx[0], src_idx[1], src_idx[2]), (signs[0], signs[1], signs[2])
+
+
+def _parse_gpmf_blob(blob: bytes, duration_sec: float, source_name: str) -> Optional[GyroTrack]:
+    """Parse raw GPMF KLV binary payload into a canonical (X, Y, Z) GyroTrack using ORIN & STMP."""
+    if not blob or b"GYRO" not in blob:
+        return None
+
+    pos = 0
+    n = len(blob)
+    devc_perm = (0, 1, 2)
+    devc_signs = (1.0, 1.0, 1.0)
+    in_strm = False
+    cur_scale = [1.0, 1.0, 1.0]
+    cur_perm = (0, 1, 2)
+    cur_signs = (1.0, 1.0, 1.0)
+    cur_stmp_us: Optional[int] = None
+    seen_orin = False
+    seen_stmp = False
+    # Store per-packet tuples: (stmp_us_or_None, list_of_[gx,gy,gz])
+    packets: List[tuple[Optional[int], List[List[float]]]] = []
+
+    while pos + 8 <= n:
+        fourcc = blob[pos : pos + 4]
+        dtype = chr(blob[pos + 4])
+        ssz = blob[pos + 5]
+        rep = struct.unpack(">H", blob[pos + 6 : pos + 8])[0]
+        pos += 8
+
+        if dtype == "\x00":
+            # Reset stream-scoped state at DEVC/STRM boundaries so ACCL/GPS5 SCAL or STMP never leaks into GYRO
+            if fourcc == b"DEVC":
+                devc_perm = (0, 1, 2)
+                devc_signs = (1.0, 1.0, 1.0)
+                in_strm = False
+                cur_scale = [1.0, 1.0, 1.0]
+                cur_perm = devc_perm
+                cur_signs = devc_signs
+                cur_stmp_us = None
+            elif fourcc == b"STRM":
+                in_strm = True
+                cur_scale = [1.0, 1.0, 1.0]
+                cur_perm = devc_perm
+                cur_signs = devc_signs
+                cur_stmp_us = None
+            continue
+
+        payload_len = ssz * rep
+        padded_len = (payload_len + 3) & ~3
+        if pos + padded_len > n:
+            break
+        payload = blob[pos : pos + payload_len]
+
+        if fourcc == b"ORIN" and dtype == "c" and payload_len >= 3:
+            orin_txt = payload[:3].decode("ascii", errors="ignore")
+            cur_perm, cur_signs = _parse_gpmf_orin(orin_txt)
+            if not in_strm:
+                devc_perm, devc_signs = cur_perm, cur_signs
+            seen_orin = True
+        elif fourcc == b"STMP" and dtype == "J" and payload_len >= 8:
+            cur_stmp_us = int(struct.unpack(">Q", payload[:8])[0])
+            seen_stmp = True
+        elif fourcc == b"SCAL" and dtype in ("s", "l", "f") and rep >= 1:
+            fmt = {"s": ">h", "l": ">i", "f": ">f"}[dtype]
+            step = struct.calcsize(fmt)
+            vals = [
+                float(struct.unpack(fmt, payload[i : i + step])[0])
+                for i in range(0, min(len(payload), step * 3), step)
+            ]
+            if vals and all(abs(v) > 1e-9 for v in vals):
+                cur_scale = vals if len(vals) == 3 else [vals[0], vals[0], vals[0]]
+        elif fourcc == b"GYRO" and dtype == "s" and ssz == 6:
+            pkt_samples: List[List[float]] = []
+            for k in range(rep):
+                off = k * 6
+                raw_g = struct.unpack(">hhh", payload[off : off + 6])
+                scaled = [raw_g[i] / cur_scale[i] for i in range(3)]
+                # Map raw channels to canonical (X, Y, Z) using ORIN source index & sign
+                mapped = [scaled[cur_perm[i]] * cur_signs[i] for i in range(3)]
+                pkt_samples.append(mapped)
+            if pkt_samples:
+                packets.append((cur_stmp_us, pkt_samples))
+
+        pos += padded_len
+
+    total_samples = sum(len(p[1]) for p in packets)
+    if total_samples < 4:
+        return None
+
+    # Reconstruct timestamps using real GPMF STMP microsecond anchors when available
+    all_om: List[List[float]] = []
+    all_ts: List[float] = []
+    valid_stmps = [p[0] for p in packets if p[0] is not None]
+    if seen_stmp and len(valid_stmps) >= 2:
+        t0_us = valid_stmps[0]
+        pkt_starts = [((p[0] - t0_us) * 1e-6) if p[0] is not None else None for p in packets]
+        diffs = [
+            pkt_starts[i + 1] - pkt_starts[i]
+            for i in range(len(pkt_starts) - 1)
+            if pkt_starts[i] is not None and pkt_starts[i + 1] is not None and pkt_starts[i + 1] > pkt_starts[i]
+        ]
+        fallback_pkt_dur = float(np.median(diffs)) if diffs else (duration_sec / max(1, len(packets)))
+        for i, (_, samples) in enumerate(packets):
+            t_start = pkt_starts[i] if pkt_starts[i] is not None else (i * fallback_pkt_dur)
+            if i + 1 < len(packets) and pkt_starts[i + 1] is not None and pkt_starts[i + 1] > t_start:
+                t_end = pkt_starts[i + 1]
+            else:
+                t_end = t_start + fallback_pkt_dur
+            m = len(samples)
+            ts_pkt = np.linspace(t_start, t_end, m, endpoint=False)
+            all_ts.extend(ts_pkt.tolist())
+            all_om.extend(samples)
+        tag = "GPMF STMP+ORIN" if seen_orin else "GPMF STMP (无ORIN，建议核对轴系)"
+    else:
+        for _, samples in packets:
+            all_om.extend(samples)
+        all_ts = np.linspace(0.0, duration_sec, len(all_om), dtype=np.float64).tolist()
+        tag = "GPMF 均匀时间估算 (缺少STMP，建议核对偏移)"
+
+    return _clean_monotonic_track(
+        np.asarray(all_ts, dtype=np.float64),
+        np.asarray(all_om, dtype=np.float64),
+        f"{source_name} ({tag})",
+    )
 
 
 def try_extract_embedded_gpmf_gyro(video_path: Path, duration_sec: float) -> Optional[GyroTrack]:
@@ -218,127 +357,37 @@ def try_extract_embedded_gpmf_gyro(video_path: Path, duration_sec: float) -> Opt
     if not ffmpeg_exe or duration_sec <= 0:
         return None
     try:
-        res = subprocess.run(
-            [
-                ffmpeg_exe,
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-i",
-                str(video_path),
-                "-codec",
-                "copy",
-                "-map",
-                "0:d:0",
-                "-f",
-                "rawvideo",
-                "pipe:1",
-            ],
-            capture_output=True,
-            timeout=15,
-            check=False,
-        )
-        blob = res.stdout
-        if not blob or b"GYRO" not in blob:
-            return None
-
-        pos = 0
-        n = len(blob)
-        cur_scale = [1.0, 1.0, 1.0]
-        cur_perm = (0, 1, 2)
-        cur_signs = (1.0, 1.0, 1.0)
-        cur_stmp_us: Optional[int] = None
-        seen_orin = False
-        seen_stmp = False
-        # Store per-packet tuples: (stmp_us_or_None, list_of_[gx,gy,gz])
-        packets: List[tuple[Optional[int], List[List[float]]]] = []
-
-        while pos + 8 <= n:
-            fourcc = blob[pos : pos + 4]
-            dtype = chr(blob[pos + 4])
-            ssz = blob[pos + 5]
-            rep = struct.unpack(">H", blob[pos + 6 : pos + 8])[0]
-            pos += 8
-
-            if dtype == "\x00":
+        # Real GoPro MP4s often put `tmcd` at 0:d:0 and `gpmd` at 0:d:1 — scan data streams in order.
+        for d_idx in range(4):
+            res = subprocess.run(
+                [
+                    ffmpeg_exe,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(video_path),
+                    "-codec",
+                    "copy",
+                    "-map",
+                    f"0:d:{d_idx}",
+                    "-f",
+                    "rawvideo",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if res.returncode != 0 or not res.stdout:
+                if d_idx == 0 and res.returncode != 0:
+                    break
                 continue
-
-            payload_len = ssz * rep
-            padded_len = (payload_len + 3) & ~3
-            if pos + padded_len > n:
-                break
-            payload = blob[pos : pos + payload_len]
-
-            if fourcc == b"ORIN" and dtype == "c" and payload_len >= 3:
-                orin_txt = payload[:3].decode("ascii", errors="ignore")
-                cur_perm, cur_signs = _parse_gpmf_orin(orin_txt)
-                seen_orin = True
-            elif fourcc == b"STMP" and dtype == "J" and payload_len >= 8:
-                cur_stmp_us = int(struct.unpack(">Q", payload[:8])[0])
-                seen_stmp = True
-            elif fourcc == b"SCAL" and dtype in ("s", "l", "f") and rep >= 1:
-                fmt = {"s": ">h", "l": ">i", "f": ">f"}[dtype]
-                step = struct.calcsize(fmt)
-                vals = [
-                    float(struct.unpack(fmt, payload[i : i + step])[0])
-                    for i in range(0, min(len(payload), step * 3), step)
-                ]
-                if vals and all(abs(v) > 1e-9 for v in vals):
-                    cur_scale = vals if len(vals) == 3 else [vals[0], vals[0], vals[0]]
-            elif fourcc == b"GYRO" and dtype == "s" and ssz == 6:
-                pkt_samples: List[List[float]] = []
-                for k in range(rep):
-                    off = k * 6
-                    raw_g = struct.unpack(">hhh", payload[off : off + 6])
-                    scaled = [raw_g[i] / cur_scale[i] for i in range(3)]
-                    # Apply GPMF ORIN axis permutation & sign alignment
-                    mapped = [scaled[cur_perm[i]] * cur_signs[i] for i in range(3)]
-                    pkt_samples.append(mapped)
-                if pkt_samples:
-                    packets.append((cur_stmp_us, pkt_samples))
-
-            pos += padded_len
-
-        total_samples = sum(len(p[1]) for p in packets)
-        if total_samples < 4:
-            return None
-
-        # Reconstruct timestamps using real GPMF STMP microsecond anchors when available
-        all_om: List[List[float]] = []
-        all_ts: List[float] = []
-        valid_stmps = [p[0] for p in packets if p[0] is not None]
-        if seen_stmp and len(valid_stmps) >= 2:
-            t0_us = valid_stmps[0]
-            pkt_starts = [((p[0] - t0_us) * 1e-6) if p[0] is not None else None for p in packets]
-            # Estimate typical packet duration from consecutive valid STMPs
-            diffs = [
-                pkt_starts[i + 1] - pkt_starts[i]
-                for i in range(len(pkt_starts) - 1)
-                if pkt_starts[i] is not None and pkt_starts[i + 1] is not None and pkt_starts[i + 1] > pkt_starts[i]
-            ]
-            fallback_pkt_dur = float(np.median(diffs)) if diffs else (duration_sec / max(1, len(packets)))
-            for i, (_, samples) in enumerate(packets):
-                t_start = pkt_starts[i] if pkt_starts[i] is not None else (i * fallback_pkt_dur)
-                if i + 1 < len(packets) and pkt_starts[i + 1] is not None and pkt_starts[i + 1] > t_start:
-                    t_end = pkt_starts[i + 1]
-                else:
-                    t_end = t_start + fallback_pkt_dur
-                m = len(samples)
-                ts_pkt = np.linspace(t_start, t_end, m, endpoint=False)
-                all_ts.extend(ts_pkt.tolist())
-                all_om.extend(samples)
-            tag = "GPMF STMP+ORIN" if seen_orin else "GPMF STMP (无ORIN，建议核对轴系)"
-        else:
-            for _, samples in packets:
-                all_om.extend(samples)
-            all_ts = np.linspace(0.0, duration_sec, len(all_om), dtype=np.float64).tolist()
-            tag = "GPMF 均匀时间估算 (缺少STMP，建议核对偏移)"
-
-        return _clean_monotonic_track(
-            np.asarray(all_ts, dtype=np.float64),
-            np.asarray(all_om, dtype=np.float64),
-            f"{video_path.name} ({tag})",
-        )
+            if b"GYRO" in res.stdout:
+                track = _parse_gpmf_blob(res.stdout, duration_sec, video_path.name)
+                if track is not None:
+                    return track
+        return None
     except Exception:
         return None
 

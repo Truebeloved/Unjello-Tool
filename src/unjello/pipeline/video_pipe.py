@@ -845,7 +845,7 @@ def repair_video(
                 max_shift = max(max_shift, warp_y.max_displacement_px())
 
                 if opts.kernel == "adaptive_cubic" and (cached_sigma is None or frame_idx % 15 == 0):
-                    cached_sigma = estimate_noise_sigma_norm(y_plane)
+                    cached_sigma = estimate_noise_sigma_norm(y_plane, bit_depth=pipe_bits)
 
                 if pipe_bits in (10, 12):
                     y_out = _remap_plane_highbit_exact(
