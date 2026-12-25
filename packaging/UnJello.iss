@@ -2,7 +2,9 @@
 ; Compile with Inno Setup 6 (`iscc packaging/UnJello.iss`) after running `python scripts/build_release.py`
 
 #define MyAppName "UnJello"
-#define MyAppVersion "0.4.2"
+#ifndef MyAppVersion
+  #define MyAppVersion "0.4.2"
+#endif
 #define MyAppPublisher "UnJello Open-Source Contributors"
 #define MyAppExeName "UnJello.exe"
 
@@ -13,10 +15,13 @@ AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
+PrivilegesRequired=lowest
+PrivilegesRequiredOverridesAllowed=dialog
 LicenseFile=..\LICENSE
 OutputDir=..\release
 OutputBaseFilename=UnJello-v{#MyAppVersion}-win64-Setup
 SetupIconFile=..\assets\unjello.ico
+UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
 SolidCompression=yes
 ArchitecturesInstallIn64BitMode=x64compatible

@@ -9,11 +9,13 @@ Builds:
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
 import zipfile
 from pathlib import Path
+from typing import Optional
 
 from PIL import Image, ImageDraw
 
@@ -170,24 +172,27 @@ def build_portable_release() -> Path:
     # Copy LICENSE & concise Quick Start guide
     shutil.copy2(ROOT / "LICENSE", app_dir / "LICENSE.txt")
     (app_dir / "使用说明_README.txt").write_text(
-        f"UnJello v{__version__} — 开源无损果冻效应 (Rolling Shutter) 修复工具 (Windows 64-bit 独立免安装版)\n"
+        f"UnJello v{__version__} — 开源果冻效应 (Rolling Shutter) GPU 几何矫正工具 (Windows 64-bit)\n"
         "========================================================================================\n\n"
         "1. 快速启动\n"
-        "   • 直接双击本目录中的 `UnJello.exe` 即可打开原生高分屏桌面工具，无需安装 Python 或 FFmpeg。\n"
-        "   • 启动后自动探测 NVIDIA / Intel Arc / AMD 显卡并匹配最优 GPU 加速算子。\n\n"
-        "2. 相机传感器读出时间库\n"
-        "   • 内置 111 组主流相机档案（24 个品牌，data/camera_readout_db.json）。\n"
-        "   • 如需新增冷门/新款机身，可在 `%USERPROFILE%\\.unjello\\custom_cameras.json` 添加。\n\n"
-        "3. DaVinci Resolve OpenFX 插件安装（可选）\n"
+        "   • 直接双击 `UnJello.exe` 即可打开原生高分屏桌面工具，无需单独安装 Python 或 FFmpeg。\n"
+        "   • 启动后自动探测 NVIDIA / Intel Arc / AMD 显卡并匹配最优 GPU 几何重采样后端。\n\n"
+        "2. 编码与质量说明\n"
+        "   • 独立导出必然经过 解码 -> 几何重采样 -> 重新编码；视频全程在原生平面 YUV (8/10/12-bit) 处理。\n"
+        "   • 如需编码环节零压缩损失，请选 `ffv1_lossless` (8/10/12-bit MKV) 或 `h265_lossless` (MP4)。\n\n"
+        "3. 相机传感器读出时间参考库\n"
+        "   • 内置 110 组主流相机参考档案（24 个品牌，data/camera_readout_db.json），已标注每条数据依据。\n"
+        "   • 如需自定义或微调机型，可在 `%USERPROFILE%\\.unjello\\custom_cameras.json` 覆盖。\n\n"
+        "4. DaVinci Resolve OpenFX 插件安装（可选）\n"
         "   • 将 `DaVinci_OFX_Plugin\\UnJello.ofx.bundle` 复制到：\n"
         "     C:\\Program Files\\Common Files\\OFX\\Plugins\\\n"
-        "   • 重启达芬奇后即可在 OpenFX -> UnJello 中直接挂载至 32-bit 浮点时间线，免二次转码。\n\n"
-        "4. 开源协议\n"
-        "   • MIT License — 欢迎提交 Issue / PR 补充更多相机读出时间与 AI 位移模型。\n",
+        "   • 重启达芬奇后可在 OpenFX -> UnJello 挂载至时间线（省去中间导出文件，当前为手动斜切/曲率参数）。\n\n"
+        "5. 开源协议\n"
+        "   • MIT License — 欢迎提交实拍样本、相机读出时间或代码贡献。\n",
         encoding="utf-8",
     )
 
-    print("[3/4] Compressing portable Windows release archive...")
+    print("[3/5] Compressing portable Windows release archive (.zip)...")
     rel_dir = ROOT / "release"
     rel_dir.mkdir(exist_ok=True)
     zip_path = rel_dir / f"UnJello-v{__version__}-win64-portable.zip"
@@ -201,8 +206,47 @@ def build_portable_release() -> Path:
                 zf.write(file_p, arcname)
 
     size_mb = zip_path.stat().st_size / (1024 * 1024)
-    print(f"[4/4] Done! Package created: {zip_path} ({size_mb:.2f} MB)")
+    print(f"[4/5] Portable archive created: {zip_path} ({size_mb:.2f} MB)")
+
+    setup_exe = build_setup_exe()
+    if setup_exe is not None:
+        exe_mb = setup_exe.stat().st_size / (1024 * 1024)
+        print(f"[5/5] Windows installer created: {setup_exe} ({exe_mb:.2f} MB)")
+    else:
+        print("[5/5] Inno Setup (ISCC.exe) not found; skipped Setup.exe build.")
     return zip_path
+
+
+def find_iscc_executable() -> Optional[Path]:
+    """Locate Inno Setup 6 command-line compiler (ISCC.exe) in PATH or standard install roots."""
+    on_path = shutil.which("iscc") or shutil.which("ISCC")
+    if on_path:
+        return Path(on_path)
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    candidates = [
+        Path(local_app) / "Programs" / "Inno Setup 6" / "ISCC.exe" if local_app else Path(),
+        Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe"),
+        Path(r"C:\Program Files\Inno Setup 6\ISCC.exe"),
+    ]
+    for cand in candidates:
+        if cand and cand.is_file():
+            return cand
+    return None
+
+
+def build_setup_exe() -> Optional[Path]:
+    """Compile standard Windows installer `release/UnJello-v<version>-win64-Setup.exe` via Inno Setup 6."""
+    iscc = find_iscc_executable()
+    iss_path = ROOT / "packaging" / "UnJello.iss"
+    if iscc is None or not iss_path.exists():
+        return None
+    subprocess.run(
+        [str(iscc), f"/DMyAppVersion={__version__}", str(iss_path)],
+        check=True,
+        cwd=str(ROOT),
+    )
+    out_exe = ROOT / "release" / f"UnJello-v{__version__}-win64-Setup.exe"
+    return out_exe if out_exe.exists() else None
 
 
 if __name__ == "__main__":
