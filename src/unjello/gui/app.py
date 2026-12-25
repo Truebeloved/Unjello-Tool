@@ -669,6 +669,7 @@ class UnJelloApp(tk.Tk):
                 [
                     ("文件路径", str(vm.path)),
                     ("分辨率 / 帧率", f"{vm.width} × {vm.height} @ {vm.fps:.3f} fps ({vm.frame_count} 帧)"),
+                    ("显示旋转 (Display Matrix)", f"{vm.rotation_deg:+.1f}° (自动保留)" if abs(vm.rotation_deg) > 1e-3 else "0° (无旋转)"),
                     ("原始编码 / 像素格式", f"{vm.codec_name} | {vm.pix_fmt} ({vm.bit_depth}-bit)"),
                     (
                         "色彩与 Log 曲线",
@@ -1044,23 +1045,23 @@ class UnJelloApp(tk.Tk):
 
         tv = ttk.Treeview(
             body,
-            columns=("brand", "model", "sensor", "gyro", "photo_e", "video_modes"),
+            columns=("brand", "model", "basis", "gyro", "photo_e", "video_modes"),
             show="headings",
             selectmode="browse",
         )
         tv.heading("brand", text="品牌", anchor=tk.W)
         tv.heading("model", text="机身型号", anchor=tk.W)
-        tv.heading("sensor", text="传感器规格", anchor=tk.W)
+        tv.heading("basis", text="数据依据", anchor=tk.W)
         tv.heading("gyro", text="内嵌陀螺仪", anchor=tk.W)
         tv.heading("photo_e", text="照片静音(ms)", anchor=tk.E)
-        tv.heading("video_modes", text="视频各模式读出时间", anchor=tk.W)
+        tv.heading("video_modes", text="视频各模式读出参考", anchor=tk.W)
 
         tv.column("brand", width=self._s(88), stretch=False)
         tv.column("model", width=self._s(210))
-        tv.column("sensor", width=self._s(155))
+        tv.column("basis", width=self._s(125), stretch=False)
         tv.column("gyro", width=self._s(110), stretch=False)
         tv.column("photo_e", width=self._s(95), anchor=tk.E, stretch=False)
-        tv.column("video_modes", width=self._s(280))
+        tv.column("video_modes", width=self._s(290))
 
         sc = ttk.Scrollbar(body, orient=tk.VERTICAL, command=tv.yview)
         tv.configure(yscrollcommand=sc.set)
@@ -1079,13 +1080,13 @@ class UnJelloApp(tk.Tk):
                     values=(
                         c.brand,
                         c.model,
-                        c.sensor or "-",
+                        c.basis_label,
                         c.gyro_format if c.gyro_embedded else "无",
                         f"{c.photo_silent_ms:.1f}",
                         c.video_modes_summary(),
                     ),
                 )
-            lbl_count.configure(text=f"显示 {len(matches)} / {len(self.db.cameras)} 组档案")
+            lbl_count.configure(text=f"显示 {len(matches)} / {len(self.db.cameras)} 组参考档案")
 
         # Bottom action bar: apply selected camera directly to readout override!
         bot = ttk.Frame(win, padding=self._s(6))

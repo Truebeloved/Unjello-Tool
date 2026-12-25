@@ -26,13 +26,13 @@ def _cmd_hwinfo() -> int:
 def _cmd_cameras(brand: str = "", search: str = "") -> int:
     db = CameraDatabase()
     items = db.search(query=search, brand=brand)
-    print(f"=== 内置相机传感器读出时间库 (共 {len(db.cameras)} 条机身档案 / {len(db.brands)} 个品牌 | 当前匹配 {len(items)} 条) ===")
-    print(f"{'品牌':<12} {'机型':<30} {'陀螺仪':<14} {'静音照片':>8}  {'视频模式读出时间 (ms)'}")
-    print("-" * 108)
+    print(f"=== 相机传感器读出时间参考库 (共 {len(db.cameras)} 条档案 / {len(db.brands)} 个品牌 | 匹配 {len(items)} 条) ===")
+    print("注: 数值为公开评测参考或同类估算初值，实际读出时间受分辨率/编码/固件影响，可用 --readout-ms 微调。")
+    print(f"{'品牌':<11} {'机型':<28} {'数据依据':<14} {'静音照片':>7}  {'视频模式读出 (ms)'}")
+    print("-" * 112)
     for c in items:
-        gyro = c.gyro_format if c.gyro_embedded else "无"
         print(
-            f"{c.brand:<12} {c.model:<30} {gyro:<14} {c.photo_silent_ms:>7.1f}  {c.video_modes_summary()}"
+            f"{c.brand:<11} {c.model:<28} {c.basis_label:<14} {c.photo_silent_ms:>6.1f}  {c.video_modes_summary()}"
         )
     return 0
 
@@ -47,6 +47,8 @@ def _cmd_probe(target: Path) -> int:
         vm = probe_video(target, db=db)
         print(f"[视频] {vm.path}")
         print(f"  分辨率/帧率 : {vm.width}x{vm.height} @ {vm.fps:.3f} fps ({vm.frame_count} 帧)")
+        if abs(vm.rotation_deg) > 1e-3:
+            print(f"  显示旋转角  : {vm.rotation_deg:+.1f}° (Display Matrix，处理时自动保留)")
         print(f"  编码/位深   : {vm.codec_name} | {vm.pix_fmt} ({vm.bit_depth}-bit)")
         print(f"  Log/色彩    : {vm.log_profile} (prim={vm.color_primaries}, trc={vm.color_transfer}, cs={vm.color_space})")
         print(f"  陀螺仪轨道  : {vm.gyro_source}")
@@ -90,14 +92,27 @@ def _cmd_repair(args: argparse.Namespace) -> int:
             print(f"[机身覆盖] 匹配 {src_c} -> readout={ms_c:.1f} ms")
 
     if mtype == "video":
+        signs_tuple = (1.0, 1.0, 1.0)
+        if args.gyro_signs:
+            parts = [float(x.strip()) for x in args.gyro_signs.split(",")]
+            if len(parts) == 3:
+                signs_tuple = (parts[0], parts[1], parts[2])
         opts = VideoRepairOptions(
             auto_crop=not args.no_crop,
+            crop_mode=args.crop_mode,
             keep_aspect=args.keep_aspect,
             readout_ms_override=readout_override,
             engine_mode=args.engine,
             backend=args.backend,
             kernel=args.kernel,
             gyro_file_override=Path(args.gyro) if args.gyro else None,
+            focal_length_mm=args.focal_mm,
+            fov_deg=args.fov_deg,
+            gyro_axis_order=args.gyro_order,
+            gyro_axis_signs=signs_tuple,
+            gyro_time_offset_ms=args.gyro_offset_ms,
+            lens_k1=args.lens_k1,
+            lens_k2=args.lens_k2,
             output_master_codec=args.codec,
         )
 
@@ -110,9 +125,16 @@ def _cmd_repair(args: argparse.Namespace) -> int:
         print(f"[完成] 输出文件: {res.output_path}")
         print(f"  解算引擎  : {res.engine_used}")
         print(f"  重采样后端: {res.resampler_backend}")
-        print(f"  输出编码  : {res.encoder_used} ({'数学无损' if res.mathematically_lossless else '有损重编码'})")
+        codec_tag = "编码环节数学无损 (重采样已改像素)" if res.codec_lossless else "有损重编码"
+        if res.encoder_fallback:
+            codec_tag += " [已触发回退]"
+        print(f"  输出编码  : {res.encoder_used} ({codec_tag})")
         print(f"  画幅变化  : {res.original_size[0]}x{res.original_size[1]} -> {res.output_size[0]}x{res.output_size[1]}")
-        print(f"  色彩标签  : {res.bit_depth_preserved}-bit | {res.log_profile_preserved}")
+        print(f"  输入/输出位深: {res.input_bit_depth}-bit -> {res.output_bit_depth}-bit | {res.log_profile_preserved}")
+        if abs(res.rotation_deg_preserved) > 1e-3:
+            print(f"  显示旋转角: {res.rotation_deg_preserved:+.1f}° (Display Matrix 已保留)")
+        for w_msg in res.encoder_warnings:
+            print(f"  [注意] {w_msg}")
         return 0
 
     if mtype in ("photo", "raw_photo"):
@@ -140,7 +162,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="unjello",
-        description="UnJello — 开源无损果冻效应 (Rolling Shutter) GPU 修复工具",
+        description="UnJello — 开源果冻效应 (Rolling Shutter) GPU 几何矫正工具",
     )
     sub = parser.add_subparsers(dest="command")
 
@@ -168,7 +190,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--codec",
         choices=("same", "ffv1_lossless", "h265_lossless", "prores_hq", "hw_auto", "hw_qsv", "hw_nvenc", "h265_10bit", "h264"),
         default="same",
-        help="视频重编码档位 (ffv1_lossless/h265_lossless 为数学无损; hw_qsv/hw_nvenc 为硬件编码; same 为 CRF 16 高码率有损)",
+        help="视频重编码档位 (ffv1_lossless/h265_lossless 为编码环节数学无损; hw_qsv/hw_nvenc 为硬件编码; same 为 CRF 16 高码率有损)",
     )
     p_rep.add_argument(
         "--photo-format",
@@ -179,7 +201,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_rep.add_argument("--readout-ms", type=float, default=None, help="手动覆盖传感器读出时间 (毫秒)")
     p_rep.add_argument("--camera", default=None, help="手动指定相机型号以查表获取读出时间 (如 'Sony FX3' / 'Canon R5')")
     p_rep.add_argument("--gyro", default=None, help="指定伴随陀螺仪文件 (.csv / .gcsv / .json)")
+    p_rep.add_argument("--focal-mm", type=float, default=None, help="陀螺仪模式: 35mm 等效焦距 (如 24 / 35 / 50)")
+    p_rep.add_argument("--fov-deg", type=float, default=None, help="陀螺仪模式: 镜头水平视场角 FOV (度，优先于 --focal-mm)")
+    p_rep.add_argument("--gyro-order", default="xyz", help="陀螺仪三轴顺序映射 (如 xyz / yxz / zxy)")
+    p_rep.add_argument("--gyro-signs", default="1,1,1", help="陀螺仪三轴符号 (如 1,1,1 或 1,-1,1)")
+    p_rep.add_argument("--gyro-offset-ms", type=float, default=0.0, help="陀螺仪相对视频的时间同步偏移 (毫秒)")
+    p_rep.add_argument("--lens-k1", type=float, default=0.0, help="镜头径向畸变系数 k1 (鱼眼/超广角)")
+    p_rep.add_argument("--lens-k2", type=float, default=0.0, help="镜头径向畸变系数 k2")
     p_rep.add_argument("--burst-neighbor", default=None, help="指定相邻连拍参考照片路径")
+    p_rep.add_argument("--crop-mode", choices=("strict", "percentile98"), default="strict", help="裁切策略: strict=全片100%%无越界(默认), percentile98=少裁但极少数峰值帧边缘钳位")
     p_rep.add_argument("--no-crop", action="store_true", help="禁用自动安全裁切")
     p_rep.add_argument("--keep-aspect", action="store_true", help="裁切时保持原始画幅比例")
 

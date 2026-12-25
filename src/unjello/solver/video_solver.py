@@ -46,24 +46,22 @@ class VideoRollingShutterSolver:
         self.dis.setUseSpatialPropagation(True)
         self.dis.setFinestScale(1)
 
-        # Tiny LRU cache (last 4 frame IDs) so prev/curr/next proxies aren't recomputed 3x
-        self._proxy_cache: Dict[int, np.ndarray] = {}
-        self._proxy_order: List[int] = []
+        # Strong-reference 3-slot ring buffer matched via `is` identity:
+        # Immune to CPython id() address reuse after garbage collection!
+        self._proxy_slots: List[Tuple[np.ndarray, np.ndarray]] = []
 
         self.onnx_model: Optional[ONNXDisplacementModel] = None
         if onnx_model_path and onnx_model_path.exists() and ONNXDisplacementModel.is_runtime_installed():
             self.onnx_model = ONNXDisplacementModel(onnx_model_path, preferred_provider=onnx_provider)
 
     def clear_cache(self) -> None:
-        self._proxy_cache.clear()
-        self._proxy_order.clear()
+        self._proxy_slots.clear()
 
     def _to_gray_proxy(self, frame: np.ndarray) -> np.ndarray:
-        """Flicker-free deterministic grayscale proxy (cached by object id)."""
-        fid = id(frame)
-        cached = self._proxy_cache.get(fid)
-        if cached is not None:
-            return cached
+        """Flicker-free deterministic grayscale proxy with safe strong-reference slot cache."""
+        for ref_frame, cached_gray in self._proxy_slots:
+            if ref_frame is frame:
+                return cached_gray
 
         h, w = frame.shape[:2]
         scale = min(1.0, self.analysis_width / float(w))
@@ -89,11 +87,9 @@ class VideoRollingShutterSolver:
         elif sigma > 0.012:
             gray = cv2.GaussianBlur(gray, (3, 3), sigmaX=0.85)
 
-        self._proxy_cache[fid] = gray
-        self._proxy_order.append(fid)
-        while len(self._proxy_order) > 5:
-            old = self._proxy_order.pop(0)
-            self._proxy_cache.pop(old, None)
+        self._proxy_slots.append((frame, gray))
+        if len(self._proxy_slots) > 4:
+            self._proxy_slots.pop(0)
         return gray
 
     @staticmethod

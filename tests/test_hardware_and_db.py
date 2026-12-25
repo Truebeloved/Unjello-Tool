@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -18,15 +19,20 @@ def test_hardware_probe() -> None:
     prof = probe_hardware()
     assert prof.cpu_count >= 1
     assert prof.ffmpeg_path is not None, "FFmpeg should be resolved (system or bundled imageio-ffmpeg)"
-    assert prof.gl_available, "ModernGL GPU context should be available on this machine"
+    if not os.environ.get("CI"):
+        assert prof.gl_available, "ModernGL GPU context should be available on local hardware"
     assert len(prof.to_rows()) >= 10
     print(f"[PASS] Hardware Probe -> Primary GPU: {prof.primary_gpu_name} | Resampler: {prof.selected_resampler}")
 
 
 def test_camera_database_expanded_and_collision_safe() -> None:
     db = CameraDatabase()
-    assert len(db.cameras) >= 85, f"Expected expanded DB (>=85 profiles), got {len(db.cameras)}"
-    assert len(db.brands) >= 18, f"Expected >=18 brands, got {len(db.brands)}: {db.brands}"
+    assert len(db.cameras) >= 100, f"Expected expanded DB (>=100 profiles), got {len(db.cameras)}"
+    assert len(db.brands) >= 20, f"Expected >=20 brands, got {len(db.brands)}: {db.brands}"
+    valid_bases = {"published_benchmark", "global_shutter_spec", "shared_sensor_group", "approximate_estimate"}
+    for c in db.cameras:
+        assert c.basis in valid_bases, f"Invalid basis on {c.id}: {c.basis}"
+        assert c.source_ref, f"Missing source_ref on {c.id}"
 
     # Multi-FPS & Multi-Resolution accuracy (Sony A7M4 4K24 FF vs 4K60 APS-C crop)
     ms_24, src_24 = db.get_video_readout_ms("ILCE-7M4", width=3840, height=2160, fps=24)
@@ -117,6 +123,23 @@ def test_camera_database_expanded_and_collision_safe() -> None:
     )
 
 
+def test_cli_help_commands() -> None:
+    import io
+    from contextlib import redirect_stdout
+    from unjello.cli import main as cli_main
+
+    for argv in (["--help"], ["repair", "--help"], ["probe", "--help"], ["cameras", "--help"]):
+        buf = io.StringIO()
+        try:
+            with redirect_stdout(buf):
+                cli_main(argv)
+        except SystemExit as exc:
+            assert exc.code == 0, f"CLI {argv} exited with {exc.code}"
+        assert "usage:" in buf.getvalue().lower()
+    print("[PASS] CLI Help Smoke Test Verified (all subcommands render without argparse format errors)")
+
+
 if __name__ == "__main__":
     test_hardware_probe()
     test_camera_database_expanded_and_collision_safe()
+    test_cli_help_commands()

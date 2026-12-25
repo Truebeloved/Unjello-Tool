@@ -129,18 +129,24 @@ class ResamplerEngine:
 
         if k_active in ("mitchell", "fast_cubic"):
             # Ring-minimized blend: cubic + bilinear envelope suppresses high-ISO ringing on CPU
-            out_f32 = cv2.remap(f32, mx_roi, my_roi, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-            lin = cv2.remap(f32, mx_roi, my_roi, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-            out_f32 = 0.7 * out_f32 + 0.3 * lin
-        elif k_active in ("adaptive_cubic", "antiring"):
-            # Sharp cubic clamped gently toward bilinear envelope to prevent ringing & noise amplification
             cub = cv2.remap(f32, mx_roi, my_roi, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
             lin = cv2.remap(f32, mx_roi, my_roi, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-            diff = cub - lin
-            # Soft-shrink high-frequency ringing spikes while preserving genuine strong edges
-            limit = np.maximum(1e-4, 0.25 * np.abs(lin) + (6.0 if orig_dtype == np.uint8 else 0.02))
-            out_f32 = lin + np.clip(diff, -limit, limit)
-            out_f32 = np.clip(out_f32, float(np.min(f32)), float(np.max(f32)))
+            out_f32 = 0.7 * cub + 0.3 * lin
+        elif k_active in ("adaptive_cubic", "antiring"):
+            # Exact 2x2 neighborhood anti-ringing clamp on bicubic (matches GPU shader physics:
+            # zero negative-lobe halos on step edges, bit-exact identity passthrough, no bilinear banding)
+            cub = cv2.remap(f32, mx_roi, my_roi, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
+            x0 = np.clip(np.floor(mx_roi).astype(np.int32), 0, w - 1)
+            y0 = np.clip(np.floor(my_roi).astype(np.int32), 0, h - 1)
+            x1 = np.minimum(x0 + 1, w - 1)
+            y1 = np.minimum(y0 + 1, h - 1)
+            nb_min = np.minimum(np.minimum(f32[y0, x0], f32[y0, x1]), np.minimum(f32[y1, x0], f32[y1, x1]))
+            nb_max = np.maximum(np.maximum(f32[y0, x0], f32[y0, x1]), np.maximum(f32[y1, x0], f32[y1, x1]))
+            clamped = np.clip(cub, nb_min, nb_max)
+            s = self.antiring_strength if k_active == "antiring" else min(1.0, max(0.85, self.antiring_strength))
+            out_f32 = cub + s * (clamped - cub)
+        elif k_active == "catmull_rom":
+            out_f32 = cv2.remap(f32, mx_roi, my_roi, interpolation=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
         else:
             out_f32 = cv2.remap(f32, mx_roi, my_roi, interpolation=cv2.INTER_LANCZOS4, borderMode=cv2.BORDER_REPLICATE)
 

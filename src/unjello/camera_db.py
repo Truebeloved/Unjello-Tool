@@ -27,10 +27,21 @@ class CameraProfile:
     photo_mechanical_ms: float
     video_modes: Dict[str, float]
     sensor: str = ""
+    basis: str = "approximate_estimate"
+    source_ref: str = ""
 
     @property
     def display_name(self) -> str:
         return f"{self.brand} {self.model}"
+
+    @property
+    def basis_label(self) -> str:
+        return {
+            "published_benchmark": "公开实测参考",
+            "global_shutter_spec": "全局快门规格",
+            "shared_sensor_group": "同传感器族估算",
+            "approximate_estimate": "经验近似初值",
+        }.get(self.basis, self.basis)
 
     def video_modes_summary(self) -> str:
         parts = [f"{k}:{v:.1f}ms" for k, v in self.video_modes.items() if k != "default"]
@@ -95,6 +106,8 @@ class CameraDatabase:
                 brand=str(item["brand"]),
                 model=str(item["model"]),
                 sensor=str(item.get("sensor", "")),
+                basis=str(item.get("basis", "approximate_estimate")),
+                source_ref=str(item.get("source_ref", "")),
                 aliases=list(item.get("aliases", [])),
                 gyro_embedded=bool(item.get("gyro_embedded", False)),
                 gyro_format=str(item.get("gyro_format", "None")),

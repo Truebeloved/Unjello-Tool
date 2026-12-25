@@ -31,19 +31,34 @@ jobs:
           cmake -S plugins/ofx -B plugins/ofx/build
           cmake --build plugins/ofx/build --config Release
 
-      - name: Run unit tests (Hardware DB & Camera Readout)
+      - name: Run full test suite (Hardware DB + Synthetic RS + Rotation + Lossless YUV)
         env:
           PYTHONPATH: src
+          CI: "true"
         run: |
           python tests/test_hardware_and_db.py
+          python tests/test_synthetic_rs.py
 
-      - name: Build standalone Windows package (.zip)
+      - name: Build standalone Windows portable package (.zip)
         run: |
           python scripts/build_release.py
 
       - name: Build Windows Setup.exe via Inno Setup
+        shell: pwsh
         run: |
-          iscc packaging/UnJello.iss
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $isccPath = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $isccPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            }
+          } else {
+            $isccPath = $iscc.Source
+          }
+          & $isccPath packaging/UnJello.iss
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4

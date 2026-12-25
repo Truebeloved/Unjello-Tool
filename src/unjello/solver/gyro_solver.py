@@ -202,8 +202,18 @@ def load_gyro_sidecar(path: Path) -> GyroTrack:
     )
 
 
+def _parse_gpmf_orin(orin_str: str) -> tuple[tuple[int, int, int], tuple[float, float, float]]:
+    """Parse 3-character GoPro GPMF ORIN orientation code (e.g. 'ZXY', 'yXZ') into (perm, signs)."""
+    axis_idx = {"x": 0, "y": 1, "z": 2}
+    if len(orin_str) != 3 or any(ch.lower() not in axis_idx for ch in orin_str):
+        return (0, 1, 2), (1.0, 1.0, 1.0)
+    perm = tuple(axis_idx[ch.lower()] for ch in orin_str)
+    signs = tuple(1.0 if ch.isupper() else -1.0 for ch in orin_str)
+    return perm, signs  # type: ignore
+
+
 def try_extract_embedded_gpmf_gyro(video_path: Path, duration_sec: float) -> Optional[GyroTrack]:
-    """Attempt native extraction of GoPro GPMF `GYRO` binary telemetry directly from MP4."""
+    """Extract GoPro GPMF `GYRO` packets with `ORIN` axis mapping & `STMP` packet timestamps."""
     ffmpeg_exe = find_ffmpeg_executable()
     if not ffmpeg_exe or duration_sec <= 0:
         return None
@@ -232,11 +242,16 @@ def try_extract_embedded_gpmf_gyro(video_path: Path, duration_sec: float) -> Opt
         if not blob or b"GYRO" not in blob:
             return None
 
-        # Parse GPMF KLV stream (4-byte FourCC + 1-byte type + 1-byte struct_size + 2-byte repeat)
         pos = 0
         n = len(blob)
         cur_scale = [1.0, 1.0, 1.0]
-        gyro_samples: List[List[float]] = []
+        cur_perm = (0, 1, 2)
+        cur_signs = (1.0, 1.0, 1.0)
+        cur_stmp_us: Optional[int] = None
+        seen_orin = False
+        seen_stmp = False
+        # Store per-packet tuples: (stmp_us_or_None, list_of_[gx,gy,gz])
+        packets: List[tuple[Optional[int], List[List[float]]]] = []
 
         while pos + 8 <= n:
             fourcc = blob[pos : pos + 4]
@@ -246,7 +261,6 @@ def try_extract_embedded_gpmf_gyro(video_path: Path, duration_sec: float) -> Opt
             pos += 8
 
             if dtype == "\x00":
-                # Nested container (DEVC / STRM): step straight into payload
                 continue
 
             payload_len = ssz * rep
@@ -255,32 +269,86 @@ def try_extract_embedded_gpmf_gyro(video_path: Path, duration_sec: float) -> Opt
                 break
             payload = blob[pos : pos + payload_len]
 
-            if fourcc == b"SCAL" and dtype in ("s", "l", "f") and rep >= 1:
-                fmt = { "s": ">h", "l": ">i", "f": ">f" }[dtype]
+            if fourcc == b"ORIN" and dtype == "c" and payload_len >= 3:
+                orin_txt = payload[:3].decode("ascii", errors="ignore")
+                cur_perm, cur_signs = _parse_gpmf_orin(orin_txt)
+                seen_orin = True
+            elif fourcc == b"STMP" and dtype == "J" and payload_len >= 8:
+                cur_stmp_us = int(struct.unpack(">Q", payload[:8])[0])
+                seen_stmp = True
+            elif fourcc == b"SCAL" and dtype in ("s", "l", "f") and rep >= 1:
+                fmt = {"s": ">h", "l": ">i", "f": ">f"}[dtype]
                 step = struct.calcsize(fmt)
-                vals = [float(struct.unpack(fmt, payload[i : i + step])[0]) for i in range(0, min(len(payload), step * 3), step)]
+                vals = [
+                    float(struct.unpack(fmt, payload[i : i + step])[0])
+                    for i in range(0, min(len(payload), step * 3), step)
+                ]
                 if vals and all(abs(v) > 1e-9 for v in vals):
                     cur_scale = vals if len(vals) == 3 else [vals[0], vals[0], vals[0]]
             elif fourcc == b"GYRO" and dtype == "s" and ssz == 6:
+                pkt_samples: List[List[float]] = []
                 for k in range(rep):
                     off = k * 6
-                    gx, gy, gz = struct.unpack(">hhh", payload[off : off + 6])
-                    gyro_samples.append([gx / cur_scale[0], gy / cur_scale[1], gz / cur_scale[2]])
+                    raw_g = struct.unpack(">hhh", payload[off : off + 6])
+                    scaled = [raw_g[i] / cur_scale[i] for i in range(3)]
+                    # Apply GPMF ORIN axis permutation & sign alignment
+                    mapped = [scaled[cur_perm[i]] * cur_signs[i] for i in range(3)]
+                    pkt_samples.append(mapped)
+                if pkt_samples:
+                    packets.append((cur_stmp_us, pkt_samples))
 
             pos += padded_len
 
-        if len(gyro_samples) < 4:
+        total_samples = sum(len(p[1]) for p in packets)
+        if total_samples < 4:
             return None
 
-        arr = np.asarray(gyro_samples, dtype=np.float64)
-        ts = np.linspace(0.0, duration_sec, len(arr), dtype=np.float64)
-        return _clean_monotonic_track(ts, arr, f"{video_path.name} (GPMF)")
+        # Reconstruct timestamps using real GPMF STMP microsecond anchors when available
+        all_om: List[List[float]] = []
+        all_ts: List[float] = []
+        valid_stmps = [p[0] for p in packets if p[0] is not None]
+        if seen_stmp and len(valid_stmps) >= 2:
+            t0_us = valid_stmps[0]
+            pkt_starts = [((p[0] - t0_us) * 1e-6) if p[0] is not None else None for p in packets]
+            # Estimate typical packet duration from consecutive valid STMPs
+            diffs = [
+                pkt_starts[i + 1] - pkt_starts[i]
+                for i in range(len(pkt_starts) - 1)
+                if pkt_starts[i] is not None and pkt_starts[i + 1] is not None and pkt_starts[i + 1] > pkt_starts[i]
+            ]
+            fallback_pkt_dur = float(np.median(diffs)) if diffs else (duration_sec / max(1, len(packets)))
+            for i, (_, samples) in enumerate(packets):
+                t_start = pkt_starts[i] if pkt_starts[i] is not None else (i * fallback_pkt_dur)
+                if i + 1 < len(packets) and pkt_starts[i + 1] is not None and pkt_starts[i + 1] > t_start:
+                    t_end = pkt_starts[i + 1]
+                else:
+                    t_end = t_start + fallback_pkt_dur
+                m = len(samples)
+                ts_pkt = np.linspace(t_start, t_end, m, endpoint=False)
+                all_ts.extend(ts_pkt.tolist())
+                all_om.extend(samples)
+            tag = "GPMF STMP+ORIN" if seen_orin else "GPMF STMP (无ORIN，建议核对轴系)"
+        else:
+            for _, samples in packets:
+                all_om.extend(samples)
+            all_ts = np.linspace(0.0, duration_sec, len(all_om), dtype=np.float64).tolist()
+            tag = "GPMF 均匀时间估算 (缺少STMP，建议核对偏移)"
+
+        return _clean_monotonic_track(
+            np.asarray(all_ts, dtype=np.float64),
+            np.asarray(all_om, dtype=np.float64),
+            f"{video_path.name} ({tag})",
+        )
     except Exception:
         return None
 
 
 class GyroRollingShutterSolver:
-    """Computes exact per-scanline 3D rotational rolling shutter WarpFields via SO(3) SLERP."""
+    """Computes per-scanline 3D rotational rolling shutter WarpFields via SO(3) SLERP.
+
+    Supports configurable focal length / FOV, IMU axis permutation & signs, time-sync offset,
+    and optional Brown-Conrady radial lens distortion (k1, k2).
+    """
 
     def __init__(
         self,
@@ -288,21 +356,32 @@ class GyroRollingShutterSolver:
         readout_ms: float,
         focal_length_px: Optional[float] = None,
         time_offset_sec: float = 0.0,
+        axis_order: str = "xyz",
         axis_signs: tuple[float, float, float] = (1.0, 1.0, 1.0),
+        lens_k1: float = 0.0,
+        lens_k2: float = 0.0,
     ) -> None:
         self.track = gyro_track
         self.readout_sec = max(0.0, float(readout_ms)) / 1000.0
         self.focal_length_px = focal_length_px
         self.time_offset_sec = float(time_offset_sec)
+        self.axis_order = (axis_order or "xyz").lower()
         self.axis_signs = np.asarray(axis_signs, dtype=np.float64)
+        self.lens_k1 = float(lens_k1)
+        self.lens_k2 = float(lens_k2)
 
-        # Pre-integrate exact cumulative camera-to-world orientation R_c2w(t) on SO(3)
         self._ts = self.track.timestamps_sec + self.time_offset_sec
         self._slerp = self._integrate_trajectory()
 
     def _integrate_trajectory(self) -> _QuatSlerp:
         ts = self._ts
-        om = self.track.omega_rad_s * self.axis_signs[None, :]
+        axis_map = {"x": 0, "y": 1, "z": 2}
+        if len(self.axis_order) == 3 and all(c in axis_map for c in self.axis_order):
+            perm = [axis_map[c] for c in self.axis_order]
+            om_reordered = self.track.omega_rad_s[:, perm]
+        else:
+            om_reordered = self.track.omega_rad_s
+        om = om_reordered * self.axis_signs[None, :]
         n = len(ts)
         dt = np.diff(ts)
         omega_mid = 0.5 * (om[:-1] + om[1:])
@@ -353,15 +432,36 @@ class GyroRollingShutterSolver:
 
             xs = (xs_px - cx) / fx
             ys = (ys_px - cy) / fy
-            x_grid = xs[None, :]
-            y_col = ys[:, None]
+            x_grid = np.broadcast_to(xs[None, :], (gh, gw)).copy()
+            y_grid = np.broadcast_to(ys[:, None], (gh, gw)).copy()
 
-            rx = dR[:, 0, 0][:, None] * x_grid + dR[:, 0, 1][:, None] * y_col + dR[:, 0, 2][:, None]
-            ry = dR[:, 1, 0][:, None] * x_grid + dR[:, 1, 1][:, None] * y_col + dR[:, 1, 2][:, None]
-            rz = np.maximum(1e-4, dR[:, 2, 0][:, None] * x_grid + dR[:, 2, 1][:, None] * y_col + dR[:, 2, 2][:, None])
+            # Optional radial lens undistortion before 3D ray rotation (for wide-angle / action cameras)
+            has_dist = (abs(self.lens_k1) > 1e-7) or (abs(self.lens_k2) > 1e-7)
+            if has_dist:
+                xu, yu = x_grid.copy(), y_grid.copy()
+                for _ in range(4):
+                    r2 = xu * xu + yu * yu
+                    rad = 1.0 + self.lens_k1 * r2 + self.lens_k2 * (r2 * r2)
+                    xu = x_grid / np.maximum(0.25, rad)
+                    yu = y_grid / np.maximum(0.25, rad)
+                x_ray, y_ray = xu, yu
+            else:
+                x_ray, y_ray = x_grid, y_grid
 
-            mx = (fx * (rx / rz) + cx).astype(np.float32)
-            my = (fy * (ry / rz) + cy).astype(np.float32)
+            rx = dR[:, 0, 0][:, None] * x_ray + dR[:, 0, 1][:, None] * y_ray + dR[:, 0, 2][:, None]
+            ry = dR[:, 1, 0][:, None] * x_ray + dR[:, 1, 1][:, None] * y_ray + dR[:, 1, 2][:, None]
+            rz = np.maximum(1e-4, dR[:, 2, 0][:, None] * x_ray + dR[:, 2, 1][:, None] * y_ray + dR[:, 2, 2][:, None])
+
+            ux = rx / rz
+            uy = ry / rz
+            if has_dist:
+                r2 = ux * ux + uy * uy
+                rad = 1.0 + self.lens_k1 * r2 + self.lens_k2 * (r2 * r2)
+                ux = ux * rad
+                uy = uy * rad
+
+            mx = (fx * ux + cx).astype(np.float32)
+            my = (fy * uy + cy).astype(np.float32)
             return mx, my
 
         # Compact smooth grid for blazing-fast GPU shader upload (exact on 64x36 grid for smooth 3D rotations!)

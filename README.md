@@ -13,12 +13,14 @@
 在下载或使用前，请先明确以下事实，避免误解：
 
 1. **独立文件导出必然经过 `解码 -> 像素级几何重采样 -> 重新编码`**
-   - 任何独立导出新文件的果冻矫正工具，在物理和编码原理上都**不可能做到“原视频码流直拷且不改像素”**——只有音频轨通过 FFmpeg `-c:a copy` 保持原码流直拷。
-   - **唯一不需要重新编码导出文件的方式**，是使用 `plugins/ofx/` 里的 C++ OpenFX 插件，在 DaVinci Resolve 时间线上直接做 32-bit 浮点实时几何矫正。
-   - **关于“无损”的准确定义**：
-     * **色彩与元数据保真**：视频全程在原生平面 YUV（8-bit / 10-bit）内做纯几何坐标重映射，**不转 RGB、不套 LUT、不做色调映射**，保留原文件的色彩标签（`color_primaries / color_trc / colorspace`）与容器元数据；照片保留 EXIF / ICC。
-     * **编码压缩控制**：视频默认 `same` 档位是 `CRF 16` 高码率**有损**重编码；如果你需要重采样后的像素在编码环节**零压缩损失**，请显式选择 **`ffv1_lossless`（FFV1 数学无损 MKV）** 或 **`h265_lossless`（x265 `lossless=1` 数学无损 MP4）**。
-     * **照片与 RAW 实情**：JPG 按原后缀重存（`quality=97`）会产生二次有损压缩，可改选 `--photo-format tiff` 或 `png` 避免二次有损；厂商私有加密 RAW（`.ARW / .CR3 / .NEF / .RAF`）通过 LibRaw（`rawpy`）去马赛克为 16-bit 线性 RGB 后写入 **Linear DNG 1.4**——它是标准线性真 RAW，但**不是**保留原始未去马赛克 Bayer 码流的原厂私有文件。
+   - 任何独立导出新文件的果冻矫正工具，在物理和编码原理上都**不可能做到“原视频码流直拷且不改像素”**——只有音频轨通过 FFmpeg `-c:a copy` 保持原码流直拷，并同步复制章节（`-map_chapters 1`）与 Display Matrix 显示旋转角（支持竖拍视频）。
+   - `plugins/ofx/` 中的 C++ OpenFX 插件可在 DaVinci Resolve 时间线上作为非破坏性效果省去中间转码文件（但最终交付成片时 Resolve 仍会渲染编码；当前插件为手动斜切/曲率参数，尚无自动光流）。
+   - **关于“无损”与流元数据的真实边界**：
+     * **色彩与原生位深链路**：视频全程在原生平面 YUV（8-bit / 10-bit / 12-bit）内做纯几何重映射，**不转 RGB、不套 LUT**；自动保留竖拍 `Display Matrix` 旋转信息。但需注意：**字幕、时间码轨、次要数据轨、VFR 可变帧率时间戳（输出强制 CFR）以及 HDR10+ / Dolby Vision RPU 动态元数据不会保留**。
+     * **编码压缩控制**：视频默认 `same` 档位是 `CRF 16` 高码率**有损**重编码；若需要重采样后的像素在**编码环节**零压缩损失，请选 **`ffv1_lossless`（支持 8/10/12-bit FFV1 MKV）** 或 **`h265_lossless`（8/10-bit `lossless=1` MP4）**——注意它仅代表编码环节数学无损，**不代表像素相对原片未变**。
+     * **硬件编码约束**：显式指定 `--codec hw_qsv / hw_nvenc` 时若驱动不可用会**直接报错中止**（绝不静默降级）；`hw_auto` 遇到 `4:2:2 / 12-bit` 源拒绝静默降采样到 `4:2:0`，并显式输出警告。
+     * **照片与 RAW 实情**：JPG 按原后缀重存（`quality=97`）会产生二次有损压缩，可改选 `--photo-format tiff` 或 `png`；厂商私有 RAW 通过 LibRaw 去马赛克为 16-bit 线性 RGB 后写入自实现的 **Linear DNG**（仅写入基础 `ColorMatrix1 / AsShotNeutral` 等标签，不是未去马赛克的原始 Bayer 码流，且仍待更多第三方 Adobe/LibRaw 实机兼容性检验）。
+     * **安全裁切策略**：默认 `--crop-mode strict` 取全片所有非切点帧的 100% 严格交集（零边缘拉伸条纹）；可选 `percentile98` 牺牲极少数剧烈峰值帧边缘换取更大视野。
 
 2. **技术栈实情（Python 调度 + GPU Shader + 外部 FFmpeg 进程，非纯 C++/Rust 零拷贝）**
    - 主程序界面、任务调度与管线控制由 **Python** 编写；
@@ -32,12 +34,13 @@
 | **OpenGL 3.3+ GPU 几何重采样** | ✅ 已实现并实测 | 跨厂商支持 Intel / NVIDIA / AMD；原生 8-bit / 16-bit UNORM (`nu2`) + 显存分块 + 结构自适应抑噪核 (`adaptive_cubic`) |
 | **OpenCL GPU 通用重采样** | ✅ 已实现并实测 | 通过 `cv2.UMat` 调用驱动自带 OpenCL，作为 OpenGL 不可用时的备用后端 |
 | **NVIDIA CUDA RawKernel** | ⚠️ 已实现代码，需手动装 CuPy | 需在 NVIDIA 机器安装 `requirements-cuda.txt`（含 `cupy-cuda12x`），未在本机无 N 卡环境实跑 |
-| **视频编码：FFV1 / H.265 数学无损** | ✅ 已实现并实测位精确 | `--codec ffv1_lossless` / `h265_lossless`，实测编码后回读与重采样输出逐像素一致 |
-| **视频编码：Intel QSV 硬件编码** | ✅ 已接入并实测 | `--codec hw_qsv` / `hw_auto` 调用 FFmpeg `hevc_qsv / h264_qsv` + `hevc_metadata` VUI 色彩标签保留 |
-| **视频编码：NVIDIA NVENC 硬件编码** | ⚠️ 已接入 FFmpeg 参数 | `--codec hw_nvenc` / `hw_auto` 调用 `hevc_nvenc / h264_nvenc` + VUI BSF，需 N 卡实机验证 |
-| **视频求解：陀螺仪 SO(3) SLERP** | ✅ 已实现（合成数据实测） | 支持 `.csv / .gcsv / .json` 伴随文件与基础 GoPro GPMF 二进制解析；Sony RTMD 仅做轨道探测，暂未内置私有二进制解码 |
-| **视频求解：二阶多帧光流** | ✅ 已实现（合成数据实测） | 两遍代理分析 + 镜头硬切保护 + 5-tap 时域平滑 + 98% 分位全局裁切 |
+| **视频编码：FFV1 / H.265 编码数学无损** | ✅ 已实测全帧 Y+U+V 位精确 | `--codec ffv1_lossless`（支持 8/10/12-bit）与 `h265_lossless`，实测全片 Y/U/V 三平面逐像素一致（仅限编码环节） |
+| **视频编码：Intel QSV 硬件编码** | ✅ 已实测（严格校验） | `--codec hw_qsv` 实测 `hevc_qsv` 10-bit + VUI（含 full-range）保留；驱动不可用时直接报错，拒绝静默降级 |
+| **视频编码：NVIDIA NVENC 硬件编码** | ⚠️ 已接入 FFmpeg 参数 | `--codec hw_nvenc` 调用 `hevc_nvenc / h264_nvenc` + VUI BSF，无 N 卡环境已测 fail-fast，需 N 卡实机验证出片 |
+| **视频求解：陀螺仪 SO(3) 旋转积分** | ⚠️ 已在合成数据验证 | 支持自定义 `--fov-deg / --focal-mm / --gyro-order / --gyro-signs / --gyro-offset-ms / --lens-k1/k2` 及 GPMF `ORIN+STMP` 解析；**真实相机使用仍需准确镜头 FOV、轴向与时间同步标定**（强鱼眼全自动方案推荐使用 Gyroflow） |
+| **视频求解：二阶多帧光流** | ✅ 已实现（合成数据实测） | 两遍 `-noautorotate` 代理分析 + 强引用帧槽缓存 + 镜头硬切保护 + 5-tap 时域平滑 + 严格 100% 安全裁切 |
 | **照片求解：连拍多帧 / 单图几何 / 参考线** | ✅ 已实现（合成数据实测） | 支持 2~3 帧连拍、单图抗广角透视分离（Huber IRLS）与交互式手动画参考线 |
+| **相机传感器读出时间参考库** | ✅ 110 组参考初值（24 品牌） | 显式标注每条数据的 `basis`（公开评测参考 / 同传感器族估算 / 经验初值）；非实验室全模式标定，请按需用 `--readout-ms` 微调 |
 | **ONNX AI 位移场推理** | 🚧 仅预留接口，**不含内置模型权重** | 代码已实现 `ONNXDisplacementModel` 接口，但仓库**不附带**任何预训练 `.onnx` 权重文件 |
 | **DaVinci Resolve OpenFX 插件** | ✅ 已可编译（C++17） | `plugins/ofx/` 可通过 CMake 编译出 `.ofx`，仅实现了基础扫描行斜切/曲率/缩放/抑噪参数，尚未接入自动光流 |
 | **真实相机实拍验证** | 🚧 待补充 | 目前自动化测试（`tests/`）以合成几何/运动仿真为主，欢迎社区提交实拍样片与反馈 |
@@ -46,7 +49,7 @@
 
 ## 核心功能概要
 
-- **111 组相机传感器读出时间库（24 个品牌）**：覆盖 Sony、Canon、Nikon、Fujifilm、Panasonic、Blackmagic、RED、ARRI、Leica、Hasselblad、GoPro、DJI、Insta360、Apple 等主流机身，支持按分辨率/帧率切换读出时间、Sony XAVC 伴随 XML（`*M01.XML`）解析及 `~/.unjello/custom_cameras.json` 自定义扩展。
+- **110 组相机传感器读出时间参考库（24 个品牌，schema 3.0）**：每条档案明确标注数据依据（公开实测参考 / 全局快门规格 / 同传感器族估算 / 经验初值），支持按分辨率/帧率切换、Sony XAVC 伴随 XML 解析及 `~/.unjello/custom_cameras.json` 自定义覆盖。
 - **结构自适应抑噪重采样算子（`adaptive_cubic`）**：自动估算画面噪底，未偏移行精确直通，真实边缘采用抗振铃 Catmull-Rom，暗部平坦区过渡至 Mitchell-Netravali，视频 U/V 色度通道单独采用无振铃 Mitchell，减少重采样噪点放大与水平相位条纹。
 - **原生 HiDPI 经典工具箱界面**：开启 Windows Per-Monitor DPI v2 感知，提供硬件探测树、任务队列、可搜索机身数据库、照片参考线交互画布与 4K 重采样测速。
 
@@ -82,7 +85,7 @@ python -m unjello
 # 查看本机 GPU 探测与重采样后端路由
 python -m unjello hwinfo
 
-# 查询内置相机读出时间库（111 组档案 / 24 个品牌）
+# 查询内置相机读出时间参考库（110 组档案 / 24 个品牌）
 python -m unjello cameras --brand Sony
 python -m unjello cameras --search R5
 

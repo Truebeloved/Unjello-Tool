@@ -57,6 +57,7 @@ class VideoMetadata:
     codec_name: str = ""
     pix_fmt: str = ""
     bit_depth: int = 8
+    rotation_deg: float = 0.0
     color_space: str = ""
     color_transfer: str = ""
     color_primaries: str = ""
@@ -313,6 +314,8 @@ def probe_video(path: Path, db: Optional[CameraDatabase] = None) -> VideoMetadat
             if m_pix:
                 meta.pix_fmt = m_pix.group(1)
                 meta.bit_depth = _bit_depth_from_pix_fmt(meta.pix_fmt)
+                if meta.pix_fmt.lower().startswith("yuvj"):
+                    meta.color_range = "pc"
                 color_paren = m_pix.group(2) or ""
                 ctoks = [t.strip() for t in color_paren.split(",") if t.strip()]
                 for tok in ctoks:
@@ -326,6 +329,15 @@ def probe_video(path: Path, db: Optional[CameraDatabase] = None) -> VideoMetadat
                             meta.color_transfer = cparts[2]
                     elif any(k in tok for k in ("bt709", "bt2020", "smpte")):
                         meta.color_space = tok
+
+        # Parse Display Matrix / legacy stream rotation (critical for vertical phone / portrait videos!)
+        m_dm = re.search(r"displaymatrix:\s*rotation\s+of\s+([-+]?\d+(?:\.\d+)?)\s+degrees", info, re.IGNORECASE)
+        if m_dm:
+            meta.rotation_deg = float(m_dm.group(1))
+        else:
+            m_rot = re.search(r"(?im)^\s*rotate\s*:\s*([-+]?\d+(?:\.\d+)?)\s*$", info)
+            if m_rot:
+                meta.rotation_deg = float(m_rot.group(1))
 
         meta.has_audio = bool(re.search(r"Stream #\d+:\d+[^\n]*Audio:", info))
         meta.log_profile = _infer_log_profile(info, meta.color_transfer, meta.color_primaries, meta.pix_fmt)
