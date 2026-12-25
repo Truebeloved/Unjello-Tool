@@ -1,17 +1,19 @@
-"""Lossless-Color Native Planar YUV 2-Pass Video Rolling Shutter Repair Pipeline.
+"""Native Planar YUV 2-Pass Video Rolling Shutter Repair Pipeline.
 
-Key noise-suppression & color-fidelity upgrades:
-  - True Native Planar YUV GPU Resampling (`yuv420p`, `yuv422p`, `yuv444p`, `yuv420p10le`,
-    `yuv422p10le`, `yuv444p10le`) — ZERO YUV<->RGB color matrix round-trip error, ZERO chroma
-    double-subsampling noise, 33%-50% faster pipe I/O!
-  - Asymmetric Luma/Chroma Noise-Safe Kernels:
-      * Y (Luma): Structure-Adaptive Anti-Ringing Cubic (`adaptive_cubic`) — sharp detail,
-        zero halo overshoot, zero flat-area noise boost, exact passthrough on zero shift!
-      * U & V (Chroma): Ring-Free Mitchell-Netravali (`mitchell`) — eliminates high-ISO chroma
-        color-speckle amplification & color fringe ringing!
-  - 5-tap scene-cut-aware Gaussian temporal smoothing `[0.06, 0.24, 0.40, 0.24, 0.06]` across
-    consecutive shots to crush frame-to-frame optical flow micro-shimmer.
-  - Even-aligned clip-wide 98th-percentile safe auto-crop (exact 4:2:0 / 4:2:2 chroma phase!).
+Honest architectural disclosure:
+  Standalone rolling shutter repair MUST decode frames, geometrically resample pixels on GPU/CPU,
+  and re-encode the output video stream (only audio is bitstream-copied via `-c:a copy`).
+  To give users genuine control over re-encoding fidelity, this pipeline provides:
+    - `ffv1_lossless` : Mathematically lossless FFV1 Level 3 (MKV, bit-exact decoded pixel round-trip!)
+    - `h265_lossless` : Mathematically lossless HEVC (`libx265 lossless=1`, MP4, bit-exact round-trip!)
+    - `prores_hq`     : Apple ProRes 422 HQ 10-bit editing master (MOV)
+    - `same`          : Visually near-lossless high-bitrate re-encode (CRF 16 libx264/libx265)
+    - `hw_qsv`        : Real Intel Quick Sync Video hardware encoding (`hevc_qsv` / `h264_qsv` + VUI BSF)
+    - `hw_nvenc`      : Real NVIDIA NVENC hardware encoding (`hevc_nvenc` / `h264_nvenc` + VUI BSF)
+    - `hw_auto`       : Automatically selects available NVENC -> QSV -> software fallback
+
+All modes operate directly in native planar YUV (`yuv420p/422p/444p` & 10-bit `yuv*p10le`)
+without YUV<->RGB color matrix round-trips, preserving Log/HDR color tags & metadata.
 """
 
 from __future__ import annotations
@@ -25,7 +27,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from ..camera_db import CameraDatabase
-from ..hardware import find_ffmpeg_executable
+from ..hardware import find_ffmpeg_executable, probe_hardware
 from ..metadata import VideoMetadata, probe_video
 from ..resampler.engine import ResamplerEngine
 from ..resampler.noise import estimate_noise_sigma_norm
@@ -52,6 +54,20 @@ PLANAR_YUV_SPECS: Dict[str, Tuple[int, int, int, np.dtype]] = {
     "yuv444p10le": (1, 1, 10, np.dtype("<u2")),
 }
 
+# ITU-T H.273 / CICP numeric IDs for HEVC/H.264 bitstream VUI preservation with HW encoders (QSV/NVENC)
+_CICP_PRIMARIES = {"bt709": 1, "bt470bg": 5, "smpte170m": 6, "bt2020": 9, "smpte432": 12}
+_CICP_TRANSFER = {
+    "bt709": 1,
+    "smpte170m": 6,
+    "linear": 8,
+    "iec61966-2-1": 13,
+    "bt2020-10": 14,
+    "bt2020-12": 15,
+    "smpte2084": 16,
+    "arib-std-b67": 18,
+}
+_CICP_MATRIX = {"bt709": 1, "bt470bg": 5, "smpte170m": 6, "bt2020nc": 9, "bt2020c": 10}
+
 
 @dataclass
 class VideoRepairOptions:
@@ -63,10 +79,20 @@ class VideoRepairOptions:
     kernel: str = "adaptive_cubic"   # 'adaptive_cubic' | 'antiring' | 'mitchell' | 'catmull_rom' | 'fast_cubic'
     gyro_file_override: Optional[Path] = None
     onnx_model_path: Optional[Path] = None
-    output_master_codec: str = "same"  # 'same' | 'prores_hq' | 'h265_10bit' | 'h264'
+    # Honest output encoder profiles:
+    #   'same'          -> CRF 16 visually near-lossless (software libx264/libx265)
+    #   'ffv1_lossless' -> Mathematically lossless FFV1 archival master (.mkv)
+    #   'h265_lossless' -> Mathematically lossless HEVC (`lossless=1`, .mp4)
+    #   'prores_hq'     -> Apple ProRes 422 HQ 10-bit editing master (.mov)
+    #   'hw_auto'       -> Auto-selects real hardware encoder (NVENC -> QSV -> software fallback)
+    #   'hw_qsv'        -> Intel Quick Sync Video hardware encoder (QSV)
+    #   'hw_nvenc'      -> NVIDIA NVENC hardware encoder (CUDA)
+    #   'h265_10bit'    -> Software 10-bit libx265 (CRF 16)
+    #   'h264'          -> Software 8-bit libx264 (CRF 16)
+    output_master_codec: str = "same"
     crf: int = 16
     temporal_smooth: bool = True
-    chroma_noise_safe: bool = True   # Use Ring-Free Mitchell-Netravali on U/V chroma planes
+    chroma_noise_safe: bool = True
 
 
 @dataclass
@@ -76,12 +102,14 @@ class VideoRepairResult:
     frames_processed: int
     engine_used: str
     resampler_backend: str
+    encoder_used: str
     original_size: Tuple[int, int]
     output_size: Tuple[int, int]
     log_profile_preserved: str
     bit_depth_preserved: int
     max_shift_px: float
-    planar_yuv_direct: bool = False
+    planar_yuv_direct: bool = True
+    mathematically_lossless: bool = False
     cancelled: bool = False
 
 
@@ -107,8 +135,10 @@ def _build_color_flags(meta: VideoMetadata) -> List[str]:
     return flags
 
 
-def _build_x265_vui_params(meta: VideoMetadata) -> str:
+def _build_x265_vui_params(meta: VideoMetadata, lossless: bool = False) -> str:
     params = ["log-level=error"]
+    if lossless:
+        params.append("lossless=1")
     if meta.color_primaries and meta.color_primaries != "unknown":
         params.append(f"colorprim={meta.color_primaries}")
     if meta.color_transfer and meta.color_transfer != "unknown":
@@ -122,8 +152,25 @@ def _build_x265_vui_params(meta: VideoMetadata) -> str:
     return ":".join(params)
 
 
+def _build_hw_vui_bsf(meta: VideoMetadata, is_hevc: bool) -> List[str]:
+    """Stamp exact CICP VUI color tags onto QSV/NVENC bitstreams via FFmpeg metadata BSF."""
+    parts: List[str] = []
+    p_id = _CICP_PRIMARIES.get((meta.color_primaries or "").lower())
+    t_id = _CICP_TRANSFER.get((meta.color_transfer or "").lower())
+    m_id = _CICP_MATRIX.get((meta.color_space or "").lower())
+    if p_id is not None:
+        parts.append(f"colour_primaries={p_id}")
+    if t_id is not None:
+        parts.append(f"transfer_characteristics={t_id}")
+    if m_id is not None:
+        parts.append(f"matrix_coefficients={m_id}")
+    if not parts:
+        return []
+    bsf_name = "hevc_metadata" if is_hevc else "h264_metadata"
+    return ["-bsf:v", f"{bsf_name}={':'.join(parts)}"]
+
+
 def _align_even_crop(cb: CropBox, full_w: int, full_h: int) -> CropBox:
-    """Guarantee even (x0, y0, width, height) for exact 4:2:0 & 4:2:2 planar YUV chroma phase."""
     x0 = min(full_w - 16, (cb.x0 + 1) & ~1)
     y0 = min(full_h - 16, (cb.y0 + 1) & ~1)
     cw = max(16, (min(full_w, cb.x1) - x0) & ~1)
@@ -131,22 +178,138 @@ def _align_even_crop(cb: CropBox, full_w: int, full_h: int) -> CropBox:
     return CropBox(x0=x0, y0=y0, x1=x0 + cw, y1=y0 + ch)
 
 
-def _choose_pipe_and_encoder(meta: VideoMetadata, opts: VideoRepairOptions) -> Tuple[str, List[str], str]:
-    """Select native planar YUV pipe pixel format (zero YUV<->RGB noise!) and matching encoder args."""
+def _can_run_ffmpeg_encoder(ffmpeg_exe: str, encoder_name: str, pix_fmt: str) -> bool:
+    """Empirically verify a hardware encoder initializes on this machine's live GPU driver."""
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg_exe,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:s=128x128:r=25:d=0.08",
+                "-c:v",
+                encoder_name,
+                "-pix_fmt",
+                pix_fmt,
+                "-f",
+                "null",
+                "-",
+            ],
+            capture_output=True,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _choose_pipe_and_encoder(
+    ffmpeg_exe: str,
+    meta: VideoMetadata,
+    opts: VideoRepairOptions,
+) -> Tuple[str, List[str], str, str, bool]:
+    """Select native planar YUV pipe pixel format & real encoder.
+
+    Returns:
+        (pipe_pix_fmt, encoder_cli_args, suggested_extension, human_encoder_label, is_math_lossless)
+    """
     is_high_bit = meta.bit_depth >= 10
     src_pix = (meta.pix_fmt or "").lower()
-    # Normalize legacy full-range j-prefixes to standard planar names (color_range flag handles range!)
     norm_pix = src_pix.replace("yuvj", "yuv")
+    mode = opts.output_master_codec
 
-    if opts.output_master_codec == "prores_hq":
-        pipe_pix = "yuv422p10le" if norm_pix not in ("yuv422p10le", "yuv444p10le") else norm_pix
-        return pipe_pix, ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"], ".mov"
-
-    if opts.output_master_codec == "h265_10bit" or (opts.output_master_codec == "same" and is_high_bit):
-        if norm_pix in ("yuv422p10le", "yuv444p10le", "yuv420p10le"):
+    # 1. Mathematically Lossless FFV1 Level 3 (MKV archival master — bit-exact round-trip!)
+    if mode == "ffv1_lossless":
+        if norm_pix in PLANAR_YUV_SPECS:
             pipe_pix = norm_pix
         else:
-            pipe_pix = "yuv422p10le" if "422" in norm_pix else "yuv420p10le"
+            pipe_pix = "yuv422p10le" if is_high_bit else "yuv420p"
+        return (
+            pipe_pix,
+            ["-c:v", "ffv1", "-level", "3", "-coder", "1", "-context", "1", "-slicecrc", "1", "-pix_fmt", pipe_pix],
+            ".mkv",
+            f"FFV1 Level 3 数学无损 ({pipe_pix})",
+            True,
+        )
+
+    # 2. Mathematically Lossless H.265 / HEVC (`lossless=1`, MP4 — bit-exact round-trip!)
+    if mode == "h265_lossless":
+        if is_high_bit:
+            pipe_pix = norm_pix if norm_pix in ("yuv420p10le", "yuv422p10le", "yuv444p10le") else "yuv420p10le"
+        else:
+            pipe_pix = norm_pix if norm_pix in ("yuv420p", "yuv422p", "yuv444p") else "yuv420p"
+        return (
+            pipe_pix,
+            [
+                "-c:v",
+                "libx265",
+                "-preset",
+                "medium",
+                "-pix_fmt",
+                pipe_pix,
+                "-x265-params",
+                _build_x265_vui_params(meta, lossless=True),
+                "-tag:v",
+                "hvc1",
+            ],
+            ".mp4",
+            f"H.265 数学无损 (libx265 lossless=1, {pipe_pix})",
+            True,
+        )
+
+    # 3. Apple ProRes 422 HQ 10-bit Editing Master (.mov)
+    if mode == "prores_hq":
+        pipe_pix = norm_pix if norm_pix in ("yuv422p10le", "yuv444p10le") else "yuv422p10le"
+        return (
+            pipe_pix,
+            ["-c:v", "prores_ks", "-profile:v", "3", "-pix_fmt", "yuv422p10le"],
+            ".mov",
+            "Apple ProRes 422 HQ 10-bit (后期母版)",
+            False,
+        )
+
+    # 4. Real Hardware Video Encoders: NVIDIA NVENC / Intel QSV (empirically probed + VUI BSF!)
+    if mode in ("hw_auto", "hw_nvenc", "hw_qsv"):
+        want_order = (
+            ["nvenc", "qsv"] if mode == "hw_auto" else (["nvenc"] if mode == "hw_nvenc" else ["qsv"])
+        )
+        # Note: NVENC/QSV standard HEVC Main 10 uses 4:2:0 p010le; 8-bit uses nv12.
+        # Keep 4:2:2 10-bit sources honest: only use HW if user explicitly asked or source is 4:2:0!
+        is_422_10 = is_high_bit and ("422" in norm_pix)
+        for hw_kind in want_order:
+            if hw_kind == "nvenc":
+                enc = "hevc_nvenc" if (is_high_bit or meta.codec_name in ("hevc", "h265")) else "h264_nvenc"
+                enc_pix = "p010le" if is_high_bit else "nv12"
+                pipe_pix = "yuv420p10le" if is_high_bit else "yuv420p"
+                if _can_run_ffmpeg_encoder(ffmpeg_exe, enc, enc_pix):
+                    args = ["-c:v", enc, "-cq", str(opts.crf), "-preset", "p5", "-pix_fmt", enc_pix]
+                    if enc == "hevc_nvenc":
+                        args.extend(["-tag:v", "hvc1"])
+                    args.extend(_build_hw_vui_bsf(meta, is_hevc=(enc == "hevc_nvenc")))
+                    note = " (4:2:2->4:2:0)" if is_422_10 else ""
+                    return args_tuple(pipe_pix, args, meta.path.suffix.lower() or ".mp4", f"NVIDIA {enc} 硬件编码{note}", False)
+            elif hw_kind == "qsv":
+                enc = "hevc_qsv" if (is_high_bit or meta.codec_name in ("hevc", "h265")) else "h264_qsv"
+                enc_pix = "p010le" if is_high_bit else "nv12"
+                pipe_pix = "yuv420p10le" if is_high_bit else "yuv420p"
+                if _can_run_ffmpeg_encoder(ffmpeg_exe, enc, enc_pix):
+                    args = ["-c:v", enc, "-global_quality", str(opts.crf), "-pix_fmt", enc_pix]
+                    if enc == "hevc_qsv":
+                        args.extend(["-tag:v", "hvc1"])
+                    args.extend(_build_hw_vui_bsf(meta, is_hevc=(enc == "hevc_qsv")))
+                    note = " (4:2:2->4:2:0)" if is_422_10 else ""
+                    return args_tuple(pipe_pix, args, meta.path.suffix.lower() or ".mp4", f"Intel {enc} 硬件编码{note}", False)
+
+    # 5. Visually Near-Lossless Software Re-encode (`same` / `h265_10bit` / `h264` / HW fallback)
+    if mode == "h265_10bit" or (mode in ("same", "hw_auto", "hw_qsv", "hw_nvenc") and is_high_bit):
+        pipe_pix = norm_pix if norm_pix in ("yuv422p10le", "yuv444p10le", "yuv420p10le") else (
+            "yuv422p10le" if "422" in norm_pix else "yuv420p10le"
+        )
         return (
             pipe_pix,
             [
@@ -159,24 +322,36 @@ def _choose_pipe_and_encoder(meta: VideoMetadata, opts: VideoRepairOptions) -> T
                 "-pix_fmt",
                 pipe_pix,
                 "-x265-params",
-                _build_x265_vui_params(meta),
+                _build_x265_vui_params(meta, lossless=False),
                 "-tag:v",
                 "hvc1",
             ],
             meta.path.suffix.lower() or ".mp4",
+            f"libx265 CRF {opts.crf} 高码率有损 ({pipe_pix})",
+            False,
         )
 
-    # 8-bit standard preserving native YUV planar subsampling (4:2:0 / 4:2:2 / 4:4:4)
     pipe_pix = norm_pix if norm_pix in ("yuv420p", "yuv422p", "yuv444p") else "yuv420p"
-    codec = "libx265" if meta.codec_name in ("hevc", "h265") else "libx264"
+    codec = "libx265" if (mode != "h264" and meta.codec_name in ("hevc", "h265")) else "libx264"
     args = ["-c:v", codec, "-crf", str(opts.crf), "-preset", "medium", "-pix_fmt", pipe_pix]
     if codec == "libx265":
-        args.extend(["-x265-params", _build_x265_vui_params(meta), "-tag:v", "hvc1"])
-    return pipe_pix, args, meta.path.suffix.lower() or ".mp4"
+        args.extend(["-x265-params", _build_x265_vui_params(meta, lossless=False), "-tag:v", "hvc1"])
+    return (
+        pipe_pix,
+        args,
+        meta.path.suffix.lower() or ".mp4",
+        f"{codec} CRF {opts.crf} 高码率有损 ({pipe_pix})",
+        False,
+    )
+
+
+def args_tuple(
+    pipe_pix: str, args: List[str], ext: str, label: str, lossless: bool
+) -> Tuple[str, List[str], str, str, bool]:
+    return pipe_pix, args, ext, label, lossless
 
 
 def _scale_warp_for_chroma(warp: WarpField, cw: int, ch: int, sub_x: int, sub_y: int) -> WarpField:
-    """Scale compact or full WarpField cleanly into subsampled chroma (U/V) plane coordinates."""
     inv_sx = 1.0 / float(sub_x)
     inv_sy = 1.0 / float(sub_y)
     if warp.compact_dx is not None and warp.compact_dy is not None:
@@ -188,7 +363,6 @@ def _scale_warp_for_chroma(warp: WarpField, cw: int, ch: int, sub_x: int, sub_y:
             method_name=warp.method_name,
             materialize_full=False,
         )
-    # Full map fallback
     import cv2
 
     mx_c = cv2.resize(warp.map_x, (cw, ch), interpolation=cv2.INTER_LINEAR) * inv_sx
@@ -204,8 +378,7 @@ def _remap_plane_10bit_exact(
     kernel_override: Optional[str],
     noise_sigma_override: Optional[float],
 ) -> np.ndarray:
-    """Bit-exact 10-bit-in-uint16 (0..1023) GPU resampling via <<6 / >>6 full-range UNORM mapping."""
-    scaled16 = (plane_10.astype(np.uint16) << 6)
+    scaled16 = plane_10.astype(np.uint16) << 6
     out16 = resampler.remap(
         scaled16,
         warp,
@@ -225,7 +398,6 @@ def _analyze_video_pass1_proxy(
     progress_cb: Optional[VideoProgressCallback],
     stop_event: Optional[threading.Event],
 ) -> List[WarpField]:
-    """Pass 1: Decode lightweight 1-channel proxy stream, compute compact WarpFields + 5-tap smoothing."""
     pw = min(meta.width, solver.analysis_width) & ~1
     ph = max(64, int(round(meta.height * (pw / float(meta.width)))) & ~1)
     frame_bytes = pw * ph
@@ -292,8 +464,6 @@ def _analyze_video_pass1_proxy(
         proc.stdout.close()
         proc.wait(timeout=10)
 
-    # Scene-cut-aware 5-tap Gaussian temporal smoothing [0.06, 0.24, 0.40, 0.24, 0.06]
-    # Eliminates optical-flow frame-to-frame shimmer without smearing across hard cuts!
     n = len(warps)
     if temporal_smooth and n >= 3:
         dx_stack = np.stack([w.compact_dx for w in warps], axis=0)
@@ -309,7 +479,6 @@ def _analyze_video_pass1_proxy(
                 j = i + off
                 if j < 0 or j >= n:
                     continue
-                # Stop window if any scene cut lies between i and j
                 lo, hi = min(i, j), max(i, j)
                 crossed = any(warps[k].is_cut_after or warps[k + 1].is_cut_before for k in range(lo, hi))
                 if crossed:
@@ -332,7 +501,7 @@ def repair_video(
     progress_cb: Optional[VideoProgressCallback] = None,
     stop_event: Optional[threading.Event] = None,
 ) -> VideoRepairResult:
-    """Repair rolling shutter distortion across a video in native planar YUV space (zero RGB round-trip noise)."""
+    """Repair rolling shutter distortion across a video in native planar YUV space."""
     opts = options or VideoRepairOptions()
     db = db or CameraDatabase()
     input_path = Path(input_path)
@@ -346,16 +515,17 @@ def repair_video(
         raise RuntimeError(f"无法读取视频尺寸: {input_path}")
 
     readout_ms = opts.readout_ms_override if opts.readout_ms_override is not None else meta.readout_ms
-    pipe_pix, enc_args, suggested_ext = _choose_pipe_and_encoder(meta, opts)
+    pipe_pix, enc_args, suggested_ext, enc_label, is_math_lossless = _choose_pipe_and_encoder(ffmpeg_exe, meta, opts)
 
     if output_path is None:
-        ext = suggested_ext if opts.output_master_codec == "prores_hq" else input_path.suffix
+        force_ext = opts.output_master_codec in ("prores_hq", "ffv1_lossless", "h265_lossless")
+        ext = suggested_ext if force_ext else (input_path.suffix or suggested_ext)
         output_path = input_path.with_name(f"{input_path.stem}_unjello{ext}")
     else:
         output_path = Path(output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Auto-route Engine A (Gyro) vs Engine B (2-Pass Visual Optical Flow / AI)
+    # Auto-route Engine A (Gyro) vs Engine B (2-Pass Visual Optical Flow / optional ONNX)
     gyro_solver: Optional[GyroRollingShutterSolver] = None
     gyro_path = opts.gyro_file_override or meta.gyro_sidecar_path
     if opts.engine_mode in ("auto", "gyro"):
@@ -408,11 +578,13 @@ def repair_video(
                 frames_processed=0,
                 engine_used=engine_label,
                 resampler_backend="Cancelled",
+                encoder_used=enc_label,
                 original_size=(meta.width, meta.height),
                 output_size=(meta.width, meta.height),
                 log_profile_preserved=meta.log_profile,
                 bit_depth_preserved=meta.bit_depth,
                 max_shift_px=0.0,
+                mathematically_lossless=is_math_lossless,
                 cancelled=True,
             )
         if not precomputed_warps:
@@ -426,11 +598,9 @@ def repair_video(
             crop_box = _align_even_crop(raw_cb, meta.width, meta.height)
             out_w, out_h = crop_box.width, crop_box.height
 
-    # Ensure even source dimensions match planar YUV crop if no crop was requested
     if crop_box is None and (out_w != meta.width or out_h != meta.height):
         crop_box = CropBox(0, 0, out_w, out_h)
 
-    # Native Planar YUV stream layout (ZERO YUV<->RGB color conversion!)
     sub_x, sub_y, pipe_bits, plane_dtype = PLANAR_YUV_SPECS[pipe_pix]
     bps = plane_dtype.itemsize
     yw, yh = meta.width, meta.height
@@ -482,6 +652,7 @@ def repair_video(
         f"{out_w}x{out_h}",
         "-r",
         f"{meta.fps:.6f}",
+        *color_flags,
         "-i",
         "pipe:0",
         "-i",
@@ -545,7 +716,6 @@ def repair_video(
                 warp_uv = _scale_warp_for_chroma(warp_y, cw_src, ch_src, sub_x, sub_y)
                 max_shift = max(max_shift, warp_y.max_displacement_px())
 
-                # Re-estimate sensor noise sigma every 15 frames (negligible cost, adapts to lighting changes!)
                 if opts.kernel == "adaptive_cubic" and (cached_sigma is None or frame_idx % 15 == 0):
                     cached_sigma = estimate_noise_sigma_norm(y_plane)
 
@@ -581,7 +751,7 @@ def repair_video(
                     progress_cb(
                         base_off + frame_idx,
                         max(1, denom),
-                        f"阶段 2/2 GPU 原生 YUV 无损渲染 ({frame_idx}/{total_frames} 帧) | {used_backend}",
+                        f"阶段 2/2 GPU 原生 YUV 渲染 ({frame_idx}/{total_frames} 帧) | {enc_label}",
                     )
     finally:
         try:
@@ -606,11 +776,13 @@ def repair_video(
         frames_processed=frame_idx,
         engine_used=engine_label,
         resampler_backend=used_backend,
+        encoder_used=enc_label,
         original_size=(meta.width, meta.height),
         output_size=(out_w, out_h),
         log_profile_preserved=meta.log_profile,
         bit_depth_preserved=meta.bit_depth,
         max_shift_px=max_shift,
         planar_yuv_direct=True,
+        mathematically_lossless=is_math_lossless,
         cancelled=cancelled,
     )

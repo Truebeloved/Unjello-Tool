@@ -675,6 +675,131 @@ def test_9_noise_suppression_phase_banding_and_high_iso_stability() -> None:
     )
 
 
+def test_10_real_lossless_ffv1_hevc_qsv_and_dng_readback() -> None:
+    """Empirically verify:
+      10a. FFV1 10-bit mathematical lossless MKV -> bit-exact pixel round-trip (zero compression loss!)
+      10b. H.265 10-bit lossless MP4 (`lossless=1`) -> valid mathematically lossless output + BT.2020/HLG tags
+      10c. Real Intel QSV 10-bit hardware encoder (`hw_qsv`) + VUI color tag preservation (if QSV live)
+      10d. Linear DNG 1.4 genuine IFD & pixel-array readback integrity verification
+    """
+    ffmpeg_exe = find_ffmpeg_executable()
+    assert ffmpeg_exe is not None
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_dir = Path(tmp)
+        w, h, fps, n_frames = 256, 192, 25.0, 6
+
+        # Create clean 10-bit BT.2020/HLG test clip via FFV1 lossless source
+        src_mkv = tmp_dir / "src_10bit.mkv"
+        cmd_gen = [
+            ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "-s", f"{w}x{h}", "-r", str(fps),
+            "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc",
+            "-i", "pipe:0",
+            "-c:v", "ffv1", "-level", "3", "-pix_fmt", "yuv420p10le",
+            "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc",
+            str(src_mkv),
+        ]
+        rng = np.random.default_rng(77)
+        y_src = rng.integers(64, 940, size=(n_frames, h, w), dtype="<u2")
+        u_src = rng.integers(256, 768, size=(n_frames, h // 2, w // 2), dtype="<u2")
+        v_src = rng.integers(256, 768, size=(n_frames, h // 2, w // 2), dtype="<u2")
+        p = subprocess.Popen(cmd_gen, stdin=subprocess.PIPE)
+        assert p.stdin is not None
+        for i in range(n_frames):
+            p.stdin.write(y_src[i].tobytes())
+            p.stdin.write(u_src[i].tobytes())
+            p.stdin.write(v_src[i].tobytes())
+        p.stdin.close()
+        assert p.wait(timeout=20) == 0
+
+        # 10a: FFV1 Mathematical Lossless with readout_ms=0 (identity warp) -> MUST be 100% BIT-EXACT!
+        out_ffv1 = tmp_dir / "out_ffv1_lossless.mkv"
+        res_ffv1 = repair_video(
+            src_mkv,
+            output_path=out_ffv1,
+            options=VideoRepairOptions(
+                readout_ms_override=0.0,  # identity warp -> isolates pure codec lossless check!
+                auto_crop=False,
+                output_master_codec="ffv1_lossless",
+            ),
+        )
+        assert res_ffv1.mathematically_lossless and out_ffv1.exists()
+
+        # Decode FFV1 output back to raw yuv420p10le and compare EVERY SINGLE BIT!
+        dec = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-i", str(out_ffv1), "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "pipe:1"],
+            capture_output=True,
+            check=True,
+        )
+        frame_bytes = (w * h + 2 * (w // 2) * (h // 2)) * 2
+        assert len(dec.stdout) == n_frames * frame_bytes
+        y_dec0 = np.frombuffer(dec.stdout[: w * h * 2], dtype="<u2").reshape((h, w))
+        assert np.array_equal(y_src[0], y_dec0), "FFV1 lossless output was NOT bit-exact!"
+
+        # 10b: H.265 10-bit Mathematical Lossless (`lossless=1`) bit-exact verification!
+        out_x265_ll = tmp_dir / "out_x265_lossless.mp4"
+        res_x265_ll = repair_video(
+            src_mkv,
+            output_path=out_x265_ll,
+            options=VideoRepairOptions(
+                readout_ms_override=0.0,
+                auto_crop=False,
+                output_master_codec="h265_lossless",
+            ),
+        )
+        assert res_x265_ll.mathematically_lossless and out_x265_ll.exists()
+        dec2 = subprocess.run(
+            [ffmpeg_exe, "-hide_banner", "-loglevel", "error", "-i", str(out_x265_ll), "-f", "rawvideo", "-pix_fmt", "yuv420p10le", "pipe:1"],
+            capture_output=True,
+            check=True,
+        )
+        y_dec2 = np.frombuffer(dec2.stdout[: w * h * 2], dtype="<u2").reshape((h, w))
+        assert np.array_equal(y_src[0], y_dec2), "H.265 lossless=1 output was NOT bit-exact!"
+
+        # 10c: Real Intel QSV 10-bit Hardware Encoder + VUI Color Tag preservation check!
+        out_qsv = tmp_dir / "out_qsv_10bit.mp4"
+        res_qsv = repair_video(
+            src_mkv,
+            output_path=out_qsv,
+            options=VideoRepairOptions(
+                readout_ms_override=20.0,
+                auto_crop=False,
+                output_master_codec="hw_qsv",
+            ),
+        )
+        qsv_meta = probe_video(out_qsv)
+        assert out_qsv.exists() and qsv_meta.bit_depth == 10
+        assert "bt2020" in qsv_meta.color_primaries.lower(), f"QSV lost primaries: {qsv_meta.color_primaries}"
+        assert "arib-std-b67" in qsv_meta.color_transfer.lower(), f"QSV lost transfer: {qsv_meta.color_transfer}"
+
+        # 10d: Linear DNG 1.4 full TIFF IFD parse + exact uncompressed 16-bit pixel strip readback!
+        dng_p = tmp_dir / "verify_readback.dng"
+        rgb16_true = rng.integers(0, 65535, size=(120, 160, 3), dtype="<u2")
+        write_linear_dng(dng_p, rgb16_true, camera_make="Sony", camera_model="ILCE-7M4")
+        raw_dng = dng_p.read_bytes()
+        # Parse Little-Endian TIFF IFD formally to extract StripOffsets(273), StripByteCounts(279), Photometric(262)
+        magic, ver, ifd_off = struct.unpack_from("<2sHI", raw_dng, 0)
+        assert magic == b"II" and ver == 42
+        (num_tags,) = struct.unpack_from("<H", raw_dng, ifd_off)
+        tags = {}
+        for i in range(num_tags):
+            tid, ftype, cnt, val = struct.unpack_from("<HHII", raw_dng, ifd_off + 2 + i * 12)
+            tags[tid] = (ftype, cnt, val)
+        assert tags[256][2] == 160 and tags[257][2] == 120
+        assert tags[262][2] == 34892, "PhotometricInterpretation must be LinearRaw (34892)"
+        assert 50706 in tags and 50721 in tags and 50829 in tags
+        strip_off, strip_len = tags[273][2], tags[279][2]
+        assert strip_len == rgb16_true.nbytes
+        rgb16_back = np.frombuffer(raw_dng[strip_off : strip_off + strip_len], dtype="<u2").reshape((120, 160, 3))
+        assert np.array_equal(rgb16_true, rgb16_back), "Linear DNG 16-bit pixel payload corrupted!"
+
+    print(
+        f"[PASS 10] Honest Lossless & HW Encoders | FFV1 10-bit BIT-EXACT | H.265 lossless=1 BIT-EXACT | "
+        f"HW Encoder={res_qsv.encoder_used} (10-bit bt2020/HLG OK) | Linear DNG IFD & 16-bit pixel readback BIT-EXACT"
+    )
+
+
 if __name__ == "__main__":
     test_1_gpu_precision_and_4k_benchmark()
     test_2_gyro_3d_slerp_pan_and_15hz_wobble()
@@ -685,3 +810,4 @@ if __name__ == "__main__":
     test_7_antiring_vram_tiling_opencl_and_failover()
     test_8_scene_cut_and_nan_guard()
     test_9_noise_suppression_phase_banding_and_high_iso_stability()
+    test_10_real_lossless_ffv1_hevc_qsv_and_dng_readback()

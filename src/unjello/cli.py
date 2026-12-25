@@ -110,8 +110,9 @@ def _cmd_repair(args: argparse.Namespace) -> int:
         print(f"[完成] 输出文件: {res.output_path}")
         print(f"  解算引擎  : {res.engine_used}")
         print(f"  重采样后端: {res.resampler_backend}")
+        print(f"  输出编码  : {res.encoder_used} ({'数学无损' if res.mathematically_lossless else '有损重编码'})")
         print(f"  画幅变化  : {res.original_size[0]}x{res.original_size[1]} -> {res.output_size[0]}x{res.output_size[1]}")
-        print(f"  保真色域  : {res.bit_depth_preserved}-bit | {res.log_profile_preserved}")
+        print(f"  色彩标签  : {res.bit_depth_preserved}-bit | {res.log_profile_preserved}")
         return 0
 
     if mtype in ("photo", "raw_photo"):
@@ -121,6 +122,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
             readout_ms_override=readout_override,
             backend=args.backend,
             kernel=args.kernel,
+            output_format_policy=args.photo_format,
             burst_neighbor_path=Path(args.burst_neighbor) if args.burst_neighbor else None,
         )
         res_p = repair_photo(src, output_path=out, options=opts_p)
@@ -162,7 +164,18 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="重采样算子核 (默认 adaptive_cubic: 边缘抗振铃锐利 + 暗部/高感无噪点放大)",
     )
     p_rep.add_argument("--engine", choices=("auto", "gyro", "visual_hybrid", "visual_scanline"), default="auto", help="视频求解引擎")
-    p_rep.add_argument("--codec", choices=("same", "prores_hq", "h265_10bit", "h264"), default="same", help="视频无损母版封装")
+    p_rep.add_argument(
+        "--codec",
+        choices=("same", "ffv1_lossless", "h265_lossless", "prores_hq", "hw_auto", "hw_qsv", "hw_nvenc", "h265_10bit", "h264"),
+        default="same",
+        help="视频重编码档位 (ffv1_lossless/h265_lossless 为数学无损; hw_qsv/hw_nvenc 为硬件编码; same 为 CRF 16 高码率有损)",
+    )
+    p_rep.add_argument(
+        "--photo-format",
+        choices=("same", "tiff", "png"),
+        default="same",
+        help="非 RAW 照片输出格式 (same 保持原后缀，JPG 会以 Q97 重存；选 tiff/png 可避免二次有损压缩)",
+    )
     p_rep.add_argument("--readout-ms", type=float, default=None, help="手动覆盖传感器读出时间 (毫秒)")
     p_rep.add_argument("--camera", default=None, help="手动指定相机型号以查表获取读出时间 (如 'Sony FX3' / 'Canon R5')")
     p_rep.add_argument("--gyro", default=None, help="指定伴随陀螺仪文件 (.csv / .gcsv / .json)")

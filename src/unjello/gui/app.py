@@ -103,7 +103,7 @@ class UnJelloApp(tk.Tk):
         super().__init__()
         self.dpi_scale = detect_window_dpi_scale(self)
 
-        self.title(f"{__app_name__} v{__version__} — 开源无损果冻效应修复工具")
+        self.title(f"{__app_name__} v{__version__} — 开源果冻效应几何矫正工具")
         self.configure(bg="#F0F0F0")
         self._apply_window_icon()
 
@@ -352,11 +352,11 @@ class UnJelloApp(tk.Tk):
             width=18,
         ).grid(row=0, column=3, sticky=tk.W, padx=px, pady=py)
 
-        ttk.Label(cfg_box, text="视频封装母版:").grid(row=1, column=0, sticky=tk.W, padx=px, pady=py)
+        ttk.Label(cfg_box, text="视频编码档位:").grid(row=1, column=0, sticky=tk.W, padx=px, pady=py)
         ttk.Combobox(
             cfg_box,
             textvariable=self.var_master_codec,
-            values=("same", "prores_hq", "h265_10bit", "h264"),
+            values=("same", "ffv1_lossless", "h265_lossless", "prores_hq", "hw_auto", "hw_qsv", "hw_nvenc", "h265_10bit", "h264"),
             state="readonly",
             width=16,
         ).grid(row=1, column=1, sticky=tk.W, padx=px, pady=py)
@@ -839,7 +839,15 @@ class UnJelloApp(tk.Tk):
         use_custom = out_dir_str and not out_dir_str.startswith("与源文件同目录")
         base_dir = Path(out_dir_str) if use_custom else task.path.parent
         if task.media_type == "video":
-            ext = ".mov" if self.var_master_codec.get() == "prores_hq" else task.path.suffix
+            codec_mode = self.var_master_codec.get()
+            if codec_mode == "prores_hq":
+                ext = ".mov"
+            elif codec_mode == "ffv1_lossless":
+                ext = ".mkv"
+            elif codec_mode == "h265_lossless":
+                ext = ".mp4"
+            else:
+                ext = task.path.suffix
         else:
             ext = task.photo_meta.output_extension if task.photo_meta else task.path.suffix
         return base_dir / f"{task.path.stem}_unjello{ext}"
@@ -928,7 +936,7 @@ class UnJelloApp(tk.Tk):
                             self._ui_queue.put(
                                 (
                                     "log",
-                                    f"[完成] {task.path.name} -> {res.output_path.name} | {res.engine_used} | {res.resampler_backend} | {res.bit_depth_preserved}-bit {res.log_profile_preserved}",
+                                    f"[完成] {task.path.name} -> {res.output_path.name} | {res.engine_used} | {res.encoder_used} | {res.resampler_backend}",
                                 )
                             )
                     else:
@@ -1116,10 +1124,10 @@ class UnJelloApp(tk.Tk):
         messagebox.showinfo(
             f"关于 {__app_name__}",
             f"{__app_name__} v{__version__}\n"
-            "开源无损果冻效应 (Rolling Shutter) 修复工具\n\n"
-            "• 仅计算几何位移场，绝不破坏原始 Log 曲线与色彩科学\n"
-            "• 常规图/视频同格式保真，厂商私有 RAW 输出标准 Linear DNG\n"
-            "• 自动适配 NVIDIA CUDA / Intel Arc / AMD GPU\n"
+            "开源果冻效应 (Rolling Shutter) 几何矫正工具\n\n"
+            "• 独立导出流程：解码 -> GPU 几何重采样 -> 重新编码 (可选 FFV1 / H.265 数学无损)\n"
+            "• 色彩与元数据保真：原生平面 YUV 保留 Log 曲线，私有 RAW 输出 16-bit Linear DNG\n"
+            "• 支持 OpenGL / OpenCL / CUDA(需 CuPy) 重采样与 QSV/NVENC 硬件编码\n"
             f"• 当前窗口 DPI 缩放: {self.dpi_scale:.2f}x (原生 HiDPI)\n"
             "• MIT 开源协议",
         )

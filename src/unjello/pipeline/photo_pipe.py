@@ -38,6 +38,11 @@ class PhotoRepairOptions:
     readout_ms_override: Optional[float] = None
     backend: str = "auto"  # 'auto' | 'cuda' | 'gpu_gl' | 'opencl' | 'cpu'
     kernel: str = "adaptive_cubic"  # 'adaptive_cubic' | 'antiring' | 'mitchell' | 'catmull_rom' | 'fast_cubic'
+    # Output format policy for photos:
+    #   'same' -> keeps input format (NOTE: JPG->JPG incurs quality=97 re-encoding; proprietary RAW -> Linear DNG)
+    #   'tiff' -> uncompressed lossless TIFF (zero re-compression loss after resampling)
+    #   'png'  -> lossless PNG
+    output_format_policy: str = "same"
     guide_lines: Optional[List[GuideLine]] = None
     burst_neighbor_path: Optional[Path] = None
     burst_delta_t_sec: float = 0.1
@@ -203,7 +208,12 @@ def repair_photo(
     readout_ms = opts.readout_ms_override if opts.readout_ms_override is not None else meta.readout_ms
 
     if output_path is None:
-        out_ext = meta.output_extension or input_path.suffix
+        if opts.output_format_policy == "tiff" and not meta.is_raw:
+            out_ext = ".tiff"
+        elif opts.output_format_policy == "png" and not meta.is_raw:
+            out_ext = ".png"
+        else:
+            out_ext = meta.output_extension or input_path.suffix
         output_path = input_path.with_name(f"{input_path.stem}_unjello{out_ext}")
     else:
         output_path = Path(output_path)

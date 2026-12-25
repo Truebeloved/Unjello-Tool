@@ -2,7 +2,7 @@
 ; Compile with Inno Setup 6 (`iscc packaging/UnJello.iss`) after running `python scripts/build_release.py`
 
 #define MyAppName "UnJello"
-#define MyAppVersion "0.3.1"
+#define MyAppVersion "0.4.0"
 #define MyAppPublisher "UnJello Open-Source Contributors"
 #define MyAppExeName "UnJello.exe"
 

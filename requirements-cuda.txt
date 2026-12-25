@@ -1,4 +1,8 @@
-# NVIDIA RTX / CUDA acceleration (e.g. RTX 3060 12GB)
+# NVIDIA CUDA GPU acceleration (for RTX / GTX GPUs with CUDA 12.x toolkit/runtime)
+# Installs CuPy so `unjello.resampler.gpu_cuda.CUDAResampler` actually executes custom CUDA kernels.
+# For CUDA 11.x drivers, replace `cupy-cuda12x` with `cupy-cuda11x`.
 -r requirements.txt
-onnxruntime-gpu>=1.18
+cupy-cuda12x>=13.0
 rawpy>=0.19
+# Optional: only needed if you load your own external ONNX displacement-field model weights
+# onnxruntime-gpu>=1.18

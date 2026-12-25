@@ -1,4 +1,6 @@
-# Intel Arc (e.g. Arc B390 iGPU) / Cross-vendor Windows DirectML acceleration
+# Optional extras for Intel / AMD Windows users (RAW decoding via LibRaw)
+# Note: GPU shader resampling (OpenGL 3.3+) and OpenCL work out of the box from requirements.txt!
 -r requirements.txt
-onnxruntime-directml>=1.18
 rawpy>=0.19
+# Optional: only needed if you load your own external ONNX displacement-field model weights
+# onnxruntime-directml>=1.18
