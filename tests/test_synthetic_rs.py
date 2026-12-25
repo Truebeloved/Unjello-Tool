@@ -1069,6 +1069,238 @@ def test_11_portrait_rotation_strict_crop_cache_and_gpmf_orin() -> None:
     )
 
 
+def _write_test_bayer_cfa_dng(
+    path: Path,
+    rgb_linear_u16: np.ndarray,
+    make: str,
+    model: str,
+    color_matrix_1: list[float] | None,
+    as_shot_neutral: list[float] | None,
+    orientation: int = 1,
+    include_exif_ifd: bool = True,
+) -> Path:
+    """Create a valid 16-bit RGGB Bayer CFA DNG (with optional ColorMatrix1 & ExifIFD) for real LibRaw testing."""
+    h, w, _ = rgb_linear_u16.shape
+    assert h % 2 == 0 and w % 2 == 0
+    bayer = np.empty((h, w), dtype="<u2")
+    bayer[0::2, 0::2] = rgb_linear_u16[0::2, 0::2, 0]  # R
+    bayer[0::2, 1::2] = rgb_linear_u16[0::2, 1::2, 1]  # G1
+    bayer[1::2, 0::2] = rgb_linear_u16[1::2, 0::2, 1]  # G2
+    bayer[1::2, 1::2] = rgb_linear_u16[1::2, 1::2, 2]  # B
+    raw_bytes = bayer.tobytes()
+
+    from unjello.pipeline.dng_writer import _build_ifd_block
+
+    entries = [
+        (254, 4, 1, struct.pack("<I", 0)),
+        (256, 4, 1, struct.pack("<I", w)),
+        (257, 4, 1, struct.pack("<I", h)),
+        (258, 3, 1, struct.pack("<H", 16)),
+        (259, 3, 1, struct.pack("<H", 1)),
+        (262, 3, 1, struct.pack("<H", 32803)),  # CFA Bayer!
+        (271, 2, len(make) + 1, make.encode("ascii") + b"\x00"),
+        (272, 2, len(model) + 1, model.encode("ascii") + b"\x00"),
+        (274, 3, 1, struct.pack("<H", orientation)),
+        (277, 3, 1, struct.pack("<H", 1)),
+        (278, 4, 1, struct.pack("<I", h)),
+        (279, 4, 1, struct.pack("<I", len(raw_bytes))),
+        (284, 3, 1, struct.pack("<H", 1)),
+        (33421, 3, 2, struct.pack("<HH", 2, 2)),
+        (33422, 1, 4, bytes([0, 1, 1, 2])),  # RGGB
+        (50706, 1, 4, bytes([1, 4, 0, 0])),
+        (50707, 1, 4, bytes([1, 4, 0, 0])),
+        (50714, 3, 1, struct.pack("<H", 0)),
+        (50717, 4, 1, struct.pack("<I", 65535)),
+        (273, 4, 1, struct.pack("<I", 0)),
+    ]
+    if color_matrix_1 is not None:
+        entries.append((50721, 10, 9, b"".join(struct.pack("<ii", int(round(v * 10000)), 10000) for v in color_matrix_1)))
+        entries.append((50778, 3, 1, struct.pack("<H", 21)))
+    if as_shot_neutral is not None:
+        entries.append((50728, 5, 3, b"".join(struct.pack("<II", int(round(v * 10000)), 10000) for v in as_shot_neutral)))
+
+    exif_entries = []
+    if include_exif_ifd:
+        entries.append((34665, 4, 1, struct.pack("<I", 0)))
+        lens_b = b"RF 35mm F1.8\x00"
+        dt_b = b"2026:12:25 09:00:00\x00"
+        exif_entries = [
+            (33434, 5, 1, struct.pack("<II", 1, 125)),        # 1/125s
+            (33437, 5, 1, struct.pack("<II", 28, 10)),        # f/2.8
+            (34855, 3, 1, struct.pack("<H", 800)),            # ISO 800
+            (36864, 7, 4, b"0232"),
+            (36867, 2, len(dt_b), dt_b),
+            (37386, 5, 1, struct.pack("<II", 350, 10)),       # 35mm
+            (42036, 2, len(lens_b), lens_b),
+        ]
+
+    ifd0_probe, ext0_probe = _build_ifd_block(entries, 8)
+    exif_off = 8 + len(ifd0_probe) + len(ext0_probe)
+    exif_blob = b""
+    if exif_entries:
+        e_ifd, e_ext = _build_ifd_block(exif_entries, exif_off)
+        exif_blob = e_ifd + e_ext
+    px_off = exif_off + len(exif_blob)
+
+    patched = []
+    for tag, ft, cnt, raw in entries:
+        if tag == 34665:
+            patched.append((tag, ft, cnt, struct.pack("<I", exif_off)))
+        elif tag == 273:
+            patched.append((tag, ft, cnt, struct.pack("<I", px_off)))
+        else:
+            patched.append((tag, ft, cnt, raw))
+    ifd0, ext0 = _build_ifd_block(patched, 8)
+    path.write_bytes(struct.pack("<2sHI", b"II", 42, 8) + ifd0 + ext0 + exif_blob + raw_bytes)
+    return path
+
+
+def test_12_libraw_bayer_dng_color_exif_pcm_and_cinema_raw() -> None:
+    """End-to-end verification using REAL LibRaw (`rawpy.imread`):
+      12a. Bayer CFA RAW DNG (custom Canon matrix + warm Tungsten WB + Portrait Orientation=6 + ExifIFD)
+           -> `repair_photo()` -> Linear DNG -> independent `rawpy.imread()` reproduces identical sRGB colors
+           (< 0.015 error!), upright portrait orientation, and intact built-in ExifIFD shooting tags!
+      12b. Proprietary-style Bayer RAW (`NIKON Z 30`, no DNG ColorMatrix1 -> LibRaw internal `rgb_xyz_matrix`)
+           -> `repair_photo()` -> Linear DNG -> independent `rawpy.imread()` reproduces identical Nikon sRGB colors!
+      12c. Honest metadata_preserved flag (False when exiftool absent, with warning!)
+      12d. BRAW/R3D classified honestly as `cinema_raw` (not fake video); PCM MOV -> MP4 ALAC & OFX track export!
+    """
+    import shutil
+    import rawpy  # type: ignore
+    from unjello.metadata import classify_media_type
+
+    # 12d-1: BRAW/R3D honesty
+    assert classify_media_type(Path("clip.braw")) == "cinema_raw"
+    assert classify_media_type(Path("clip.R3D")) == "cinema_raw"
+
+    M_srgb_to_xyz = np.array(
+        [[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750], [0.0193339, 0.1191920, 0.9503041]],
+        dtype=np.float64,
+    )
+    patches = np.array([[0.45, 0.45, 0.45], [0.55, 0.14, 0.10], [0.12, 0.48, 0.15], [0.10, 0.18, 0.55]])
+
+    with tempfile.TemporaryDirectory() as tmp:
+        td = Path(tmp)
+
+        # ---- 12a: Bayer CFA DNG with custom matrix, warm WB, Portrait Orientation=6, & ExifIFD ----
+        cm_canon = np.array([[0.85, -0.25, -0.08], [-0.35, 1.18, 0.19], [-0.05, 0.16, 0.68]], dtype=np.float64)
+        xyz_d65 = np.array([0.95047, 1.0, 1.08883])
+        wb_mult = np.array([1.25, 1.0, 0.72])
+        cam_w = (cm_canon @ xyz_d65) * wb_mult
+        cam_w /= cam_w[1]
+
+        # Landscape encoded 192x128 with Orientation=6 -> upright portrait 128x192!
+        raw_scene = np.zeros((128, 192, 3), dtype=np.uint16)
+        for idx, pcol in enumerate(patches):
+            cam = np.clip((cm_canon @ (M_srgb_to_xyz @ pcol)) * wb_mult, 0.0, 1.0)
+            r0, c0 = (idx // 2) * 64, (idx % 2) * 96
+            raw_scene[r0 : r0 + 64, c0 : c0 + 96] = np.rint(cam * 65535.0).astype(np.uint16)
+
+        src_bayer = _write_test_bayer_cfa_dng(
+            td / "canon_portrait_bayer.dng",
+            raw_scene,
+            make="Canon",
+            model="EOS R5",
+            color_matrix_1=cm_canon.flatten().tolist(),
+            as_shot_neutral=cam_w.tolist(),
+            orientation=6,
+            include_exif_ifd=True,
+        )
+
+        with rawpy.imread(str(src_bayer)) as r_src:
+            srgb_src = r_src.postprocess(gamma=(1, 1), no_auto_bright=True, output_bps=16, use_camera_wb=True, output_color=rawpy.ColorSpace.sRGB)
+        assert srgb_src.shape[0] > srgb_src.shape[1], "Source portrait Bayer DNG should decode upright"
+
+        res_dng = repair_photo(src_bayer, options=PhotoRepairOptions(auto_crop=False))
+        assert res_dng.output_path.suffix.lower() == ".dng"
+        if not shutil.which("exiftool"):
+            assert res_dng.metadata_preserved is False and len(res_dng.metadata_warnings) >= 1
+
+        with rawpy.imread(str(res_dng.output_path)) as r_out:
+            srgb_out = r_out.postprocess(gamma=(1, 1), no_auto_bright=True, output_bps=16, use_camera_wb=True, output_color=rawpy.ColorSpace.sRGB)
+        assert srgb_out.shape == srgb_src.shape, f"Orientation/size mismatch: {srgb_out.shape} vs {srgb_src.shape}"
+
+        # Compare all 4 patch interiors quantitatively in independent LibRaw sRGB output!
+        h_u, w_u = srgb_src.shape[:2]
+        max_patch_err = 0.0
+        for ry in (h_u // 4, (3 * h_u) // 4):
+            for rx in (w_u // 4, (3 * w_u) // 4):
+                v_s = np.mean(srgb_src[ry - 10 : ry + 10, rx - 10 : rx + 10], axis=(0, 1)) / 65535.0
+                v_o = np.mean(srgb_out[ry - 10 : ry + 10, rx - 10 : rx + 10], axis=(0, 1)) / 65535.0
+                max_patch_err = max(max_patch_err, float(np.max(np.abs(v_s - v_o))))
+        assert max_patch_err < 0.015, f"Linear DNG color cast detected by LibRaw! max_patch_err={max_patch_err:.4f}"
+
+        # Verify built-in ExifIFD readback INDEPENDENTLY via LibRaw (`rawpy.RawPy.other` / `lens`)
+        # AND via binary TIFF ExifIFD parser (even without external exiftool!)
+        with rawpy.imread(str(res_dng.output_path)) as r_meta:
+            assert abs(float(r_meta.other.shutter_speed) - (1.0 / 125.0)) < 1e-4, f"LibRaw shutter lost: {r_meta.other.shutter_speed}"
+            assert abs(float(r_meta.other.aperture) - 2.8) < 0.05, f"LibRaw aperture lost: {r_meta.other.aperture}"
+            assert abs(float(r_meta.other.iso_speed) - 800.0) < 1.0, f"LibRaw ISO lost: {r_meta.other.iso_speed}"
+            assert abs(float(r_meta.other.focal_length) - 35.0) < 0.1, f"LibRaw focal_length lost: {r_meta.other.focal_length}"
+        from unjello.metadata import extract_photo_exif_fields
+        ef_back = extract_photo_exif_fields(res_dng.output_path)
+        assert "RF 35mm F1.8" in str(ef_back.get("lens_model", "")), f"LensModel lost: {ef_back}"
+
+        # ---- 12b: Nikon Z 30 internal LibRaw `rgb_xyz_matrix` path (NO embedded ColorMatrix1!) ----
+        cm_z30 = np.array([[1.0339, -0.3822, -0.0890], [-0.4183, 1.2023, 0.2436], [-0.0671, 0.1638, 0.7049]])
+        z30_scene = np.zeros((128, 128, 3), dtype=np.uint16)
+        for idx, pcol in enumerate(patches):
+            cam = np.clip(cm_z30 @ (M_srgb_to_xyz @ pcol), 0.0, 1.0)
+            r0, c0 = (idx // 2) * 64, (idx % 2) * 64
+            z30_scene[r0 : r0 + 64, c0 : c0 + 64] = np.rint(cam * 65535.0).astype(np.uint16)
+        src_z30 = _write_test_bayer_cfa_dng(
+            td / "nikon_z30_internal.dng",
+            z30_scene,
+            make="NIKON CORPORATION",
+            model="NIKON Z 30",
+            color_matrix_1=None,
+            as_shot_neutral=None,
+            orientation=1,
+            include_exif_ifd=False,
+        )
+        with rawpy.imread(str(src_z30)) as r_zsrc:
+            z_srgb_src = r_zsrc.postprocess(gamma=(1, 1), no_auto_bright=True, output_bps=16, use_camera_wb=True, output_color=rawpy.ColorSpace.sRGB)
+        res_z30 = repair_photo(src_z30, options=PhotoRepairOptions(auto_crop=False))
+        with rawpy.imread(str(res_z30.output_path)) as r_zout:
+            z_srgb_out = r_zout.postprocess(gamma=(1, 1), no_auto_bright=True, output_bps=16, use_camera_wb=True, output_color=rawpy.ColorSpace.sRGB)
+        z_err = float(np.max(np.abs(np.mean(z_srgb_src[16:48, 16:48], axis=(0, 1)) - np.mean(z_srgb_out[16:48, 16:48], axis=(0, 1)))) / 65535.0)
+        z_red_err = float(np.max(np.abs(np.mean(z_srgb_src[16:48, 80:112], axis=(0, 1)) - np.mean(z_srgb_out[16:48, 80:112], axis=(0, 1)))) / 65535.0)
+        assert max(z_err, z_red_err) < 0.015, f"Nikon Z 30 internal matrix color cast! err={max(z_err, z_red_err):.4f}"
+
+        # ---- 12d-2: PCM audio MOV -> MP4 ALAC fallback + OFX track CSV export ----
+        ffmpeg_exe = find_ffmpeg_executable()
+        assert ffmpeg_exe is not None
+        pcm_mov = td / "nikon_pcm_sim.mov"
+        subprocess.run(
+            [
+                ffmpeg_exe, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=192x128:rate=25:duration=0.2",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.2",
+                "-c:v", "libx264", "-pix_fmt", "yuvj420p", "-color_range", "pc",
+                "-c:a", "pcm_s16le", str(pcm_mov),
+            ],
+            check=True,
+        )
+        m_pcm = probe_video(pcm_mov)
+        assert m_pcm.audio_codec == "pcm_s16le" and m_pcm.color_range == "pc"
+        out_mp4 = td / "nikon_pcm_out.mp4"
+        ofx_csv = td / "nikon_pcm_out.unjello_track.csv"
+        res_pcm = repair_video(
+            pcm_mov,
+            output_path=out_mp4,
+            options=VideoRepairOptions(readout_ms_override=21.0, output_master_codec="same", export_ofx_track_path=ofx_csv),
+        )
+        assert out_mp4.exists() and any("ALAC" in w for w in res_pcm.encoder_warnings)
+        assert ofx_csv.exists() and "skew_px" in ofx_csv.read_text(encoding="utf-8")
+        m_out_pcm = probe_video(out_mp4)
+        assert m_out_pcm.color_range == "pc", f"Full-range pc lost! got {m_out_pcm.color_range}"
+
+    print(
+        f"[PASS 12] Real LibRaw Bayer->Linear DNG (Canon err={max_patch_err:.5f}, Nikon Z30 err={max(z_err, z_red_err):.5f}, "
+        f"Portrait=6 + Built-in ExifIFD OK) | BRAW/R3D Honesty | PCM->ALAC & PC-Range & OFX Track CSV OK"
+    )
+
+
 if __name__ == "__main__":
     test_1_gpu_precision_and_4k_benchmark()
     test_2_gyro_3d_slerp_pan_and_15hz_wobble()
@@ -1081,3 +1313,4 @@ if __name__ == "__main__":
     test_9_noise_suppression_phase_banding_and_high_iso_stability()
     test_10_real_lossless_ffv1_hevc_qsv_and_dng_readback()
     test_11_portrait_rotation_strict_crop_cache_and_gpmf_orin()
+    test_12_libraw_bayer_dng_color_exif_pcm_and_cinema_raw()

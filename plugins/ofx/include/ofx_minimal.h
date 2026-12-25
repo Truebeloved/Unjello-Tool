@@ -23,10 +23,13 @@ typedef struct OfxImageEffectStruct *OfxImageEffectHandle;
 typedef struct OfxImageClipStruct *OfxImageClipHandle;
 typedef struct OfxParamSetStruct *OfxParamSetHandle;
 typedef struct OfxParamStruct *OfxParamHandle;
+typedef struct OfxMutex *OfxMutexHandle;
 
 typedef struct OfxRectI {
     int x1, y1, x2, y2;
 } OfxRectI;
+
+typedef void (*OfxThreadFunctionV1)(unsigned int threadIndex, unsigned int threadMax, void *customArg);
 
 #define kOfxStatOK 0
 #define kOfxStatFailed 1
@@ -38,6 +41,7 @@ typedef struct OfxRectI {
 #define kOfxActionCreateInstance "OfxActionCreateInstance"
 #define kOfxActionDestroyInstance "OfxActionDestroyInstance"
 #define kOfxImageEffectActionDescribeInContext "OfxImageEffectActionDescribeInContext"
+#define kOfxImageEffectActionGetFramesNeeded "OfxImageEffectActionGetFramesNeeded"
 #define kOfxImageEffectActionRender "OfxImageEffectActionRender"
 
 #define kOfxImageEffectPluginApi "OfxImageEffectPluginAPI"
@@ -45,15 +49,20 @@ typedef struct OfxRectI {
 #define kOfxPropertySuite "OfxPropertySuite"
 #define kOfxImageEffectSuite "OfxImageEffectSuite"
 #define kOfxParameterSuite "OfxParameterSuite"
+#define kOfxMultiThreadSuite "OfxMultiThreadSuite"
 
 #define kOfxPropLabel "OfxPropLabel"
 #define kOfxPropShortLabel "OfxPropShortLabel"
 #define kOfxPropLongLabel "OfxPropLongLabel"
 #define kOfxPropTime "OfxPropTime"
+#define kOfxPropInstanceData "OfxPropInstanceData"
+
 #define kOfxImageEffectPropGrouping "OfxImageEffectPluginPropGrouping"
 #define kOfxImageEffectPropSupportedContexts "OfxImageEffectPropSupportedContexts"
 #define kOfxImageEffectPropSupportedPixelDepths "OfxImageEffectPropSupportedPixelDepths"
 #define kOfxImageEffectPropSupportedComponents "OfxImageEffectPropSupportedComponents"
+#define kOfxImageEffectPropTemporalClipAccess "OfxImageEffectPropTemporalClipAccess"
+#define kOfxImageEffectPropFrameRate "OfxImageEffectPropFrameRate"
 #define kOfxImageEffectPropRenderWindow "OfxImageEffectPropRenderWindow"
 #define kOfxImageEffectContextFilter "OfxImageEffectContextFilter"
 #define kOfxBitDepthFloat "OfxBitDepthFloat"
@@ -61,12 +70,20 @@ typedef struct OfxRectI {
 #define kOfxImagePropData "OfxImagePropData"
 #define kOfxImagePropRowBytes "OfxImagePropRowBytes"
 #define kOfxImagePropBounds "OfxImagePropBounds"
+
 #define kOfxParamTypeDouble "OfxParamTypeDouble"
+#define kOfxParamTypeInteger "OfxParamTypeInteger"
+#define kOfxParamTypeBoolean "OfxParamTypeBoolean"
+#define kOfxParamTypeChoice "OfxParamTypeChoice"
+#define kOfxParamTypeString "OfxParamTypeString"
 #define kOfxParamPropDefault "OfxParamPropDefault"
 #define kOfxParamPropMin "OfxParamPropMin"
 #define kOfxParamPropMax "OfxParamPropMax"
 #define kOfxParamPropDisplayMin "OfxParamPropDisplayMin"
 #define kOfxParamPropDisplayMax "OfxParamPropDisplayMax"
+#define kOfxParamPropChoiceOption "OfxParamPropChoiceOption"
+#define kOfxParamPropStringMode "OfxParamPropStringMode"
+#define kOfxParamStringIsFilePath "OfxParamStringIsFilePath"
 
 typedef struct OfxHost {
     OfxPropertySetHandle host;
@@ -135,6 +152,18 @@ typedef struct OfxParameterSuiteV1 {
     OfxStatus (*paramGetValue)(OfxParamHandle paramHandle, ...);
     OfxStatus (*paramGetValueAtTime)(OfxParamHandle paramHandle, OfxTime time, ...);
 } OfxParameterSuiteV1;
+
+typedef struct OfxMultiThreadSuiteV1 {
+    OfxStatus (*multiThread)(OfxThreadFunctionV1 func, unsigned int nThreads, void *customArg);
+    OfxStatus (*multiThreadNumCPUs)(unsigned int *nCPUs);
+    OfxStatus (*multiThreadIndex)(unsigned int *threadIndex);
+    int (*multiThreadIsSpawnedThread)(void);
+    OfxStatus (*mutexCreate)(OfxMutexHandle *mutex, int lockCount);
+    OfxStatus (*mutexDestroy)(const OfxMutexHandle mutex);
+    OfxStatus (*mutexLock)(const OfxMutexHandle mutex);
+    OfxStatus (*mutexUnLock)(const OfxMutexHandle mutex);
+    OfxStatus (*mutexTryLock)(const OfxMutexHandle mutex);
+} OfxMultiThreadSuiteV1;
 
 #ifdef __cplusplus
 }

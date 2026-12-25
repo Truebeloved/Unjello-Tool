@@ -16,7 +16,8 @@ from PIL import ExifTags, Image
 from .camera_db import CameraDatabase
 from .hardware import find_ffmpeg_executable
 
-VIDEO_EXTENSIONS = {".mp4", ".mov", ".mxf", ".mkv", ".avi", ".mts", ".m2ts", ".braw", ".r3d"}
+VIDEO_EXTENSIONS = {".mp4", ".mov", ".mxf", ".mkv", ".avi", ".mts", ".m2ts"}
+PROPRIETARY_CINEMA_RAW_EXTENSIONS = {".braw", ".r3d"}
 STANDARD_PHOTO_EXTENSIONS = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp", ".bmp"}
 RAW_PHOTO_EXTENSIONS = {
     ".dng",
@@ -37,6 +38,8 @@ PHOTO_EXTENSIONS = STANDARD_PHOTO_EXTENSIONS | RAW_PHOTO_EXTENSIONS
 
 def classify_media_type(path: Path) -> str:
     ext = path.suffix.lower()
+    if ext in PROPRIETARY_CINEMA_RAW_EXTENSIONS:
+        return "cinema_raw"
     if ext in VIDEO_EXTENSIONS:
         return "video"
     if ext in RAW_PHOTO_EXTENSIONS:
@@ -64,6 +67,7 @@ class VideoMetadata:
     color_range: str = ""
     log_profile: str = "标准 / Rec.709"
     has_audio: bool = False
+    audio_codec: str = ""
     camera_model: str = ""
     has_gyro: bool = False
     gyro_source: str = "无"
@@ -352,7 +356,10 @@ def probe_video(path: Path, db: Optional[CameraDatabase] = None) -> VideoMetadat
         # Parse Display Matrix / legacy stream rotation (compatible with FFmpeg 4..9+)
         meta.rotation_deg = _parse_rotation_from_ffmpeg_info(info)
 
-        meta.has_audio = bool(re.search(r"Stream #\d+:\d+[^\n]*Audio:", info))
+        m_aud = re.search(r"Stream #\d+:\d+[^\n]*Audio:\s*([a-zA-Z0-9_]+)", info)
+        meta.has_audio = bool(m_aud)
+        if m_aud:
+            meta.audio_codec = m_aud.group(1).lower()
         meta.log_profile = _infer_log_profile(info, meta.color_transfer, meta.color_primaries, meta.pix_fmt)
 
         if re.search(r"Data:\s*bin_data\s*\((?:rtmd|gpmd|djmd|camm)", info, re.IGNORECASE):
@@ -578,14 +585,228 @@ def detect_burst_groups(
     return groups
 
 
+def _clean_exif_str(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        text = val.decode("utf-8", errors="ignore")
+    else:
+        text = str(val)
+    return text.replace("\x00", "").strip()
+
+
+def _to_float_or_none(val: Any) -> Optional[float]:
+    if val is None:
+        return None
+    try:
+        if isinstance(val, tuple) and len(val) == 2 and float(val[1]) != 0.0:
+            return float(val[0]) / float(val[1])
+        f = float(val)
+        return f if (f == f and abs(f) < 1e12) else None
+    except Exception:
+        return None
+
+
+def _read_tiff_exif_ifd_raw(path: Path) -> Dict[str, Any]:
+    """Pure-Python TIFF/DNG IFD0 + ExifIFD (tag 34665) reader (works on .DNG/.NEF/.ARW/.CR2 even when PIL refuses CFA/LinearRaw)."""
+    import struct
+
+    fields: Dict[str, Any] = {}
+    try:
+        with open(path, "rb") as f:
+            data = f.read(2 * 1024 * 1024)  # EXIF/IFD headers always reside near start of TIFF/RAW
+    except Exception:
+        return fields
+    if len(data) < 8:
+        return fields
+    bo = data[:2]
+    if bo == b"II":
+        end = "<"
+    elif bo == b"MM":
+        end = ">"
+    else:
+        return fields
+    magic, ifd0_off = struct.unpack_from(end + "HI", data, 2)
+    if magic not in (42, 0x4F52):  # Standard TIFF 42 or Olympus ORF
+        return fields
+
+    type_sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 9: 4, 10: 8}
+
+    def _parse_ifd(offset: int) -> Dict[int, Any]:
+        out: Dict[int, Any] = {}
+        if offset <= 0 or offset + 2 > len(data):
+            return out
+        (count,) = struct.unpack_from(end + "H", data, offset)
+        pos = offset + 2
+        for _ in range(min(count, 512)):
+            if pos + 12 > len(data):
+                break
+            tag, ftype, cnt = struct.unpack_from(end + "HHI", data, pos)
+            val_bytes = data[pos + 8 : pos + 12]
+            pos += 12
+            tsz = type_sizes.get(ftype, 0)
+            if tsz == 0 or cnt <= 0:
+                continue
+            total = tsz * cnt
+            if total <= 4:
+                raw = val_bytes[:total]
+            else:
+                (voff,) = struct.unpack_from(end + "I", val_bytes, 0)
+                if voff + total > len(data):
+                    continue
+                raw = data[voff : voff + total]
+            if ftype == 2:
+                out[tag] = raw.decode("ascii", errors="ignore").replace("\x00", "").strip()
+            elif ftype == 3:
+                vals = struct.unpack_from(end + f"{cnt}H", raw, 0)
+                out[tag] = vals[0] if cnt == 1 else vals
+            elif ftype == 4:
+                vals = struct.unpack_from(end + f"{cnt}I", raw, 0)
+                out[tag] = vals[0] if cnt == 1 else vals
+            elif ftype == 5 and cnt >= 1:
+                num, den = struct.unpack_from(end + "II", raw, 0)
+                out[tag] = (float(num) / float(den)) if den else None
+            elif ftype == 10 and cnt >= 1:
+                num, den = struct.unpack_from(end + "ii", raw, 0)
+                out[tag] = (float(num) / float(den)) if den else None
+        return out
+
+    ifd0 = _parse_ifd(ifd0_off)
+    if not ifd0:
+        return fields
+    if ifd0.get(306):
+        fields["datetime_original"] = _clean_exif_str(ifd0[306])[:19]
+    exif_ptr = ifd0.get(34665)
+    if isinstance(exif_ptr, int) and exif_ptr > 0:
+        eifd = _parse_ifd(exif_ptr)
+        exp = _to_float_or_none(eifd.get(33434))
+        if exp and exp > 0:
+            fields["exposure_time"] = exp
+        fn = _to_float_or_none(eifd.get(33437))
+        if fn and fn > 0:
+            fields["f_number"] = fn
+        iso_raw = eifd.get(34855) or eifd.get(34866)
+        if isinstance(iso_raw, (list, tuple)) and iso_raw:
+            iso_raw = iso_raw[0]
+        iso_f = _to_float_or_none(iso_raw)
+        if iso_f and iso_f > 0:
+            fields["iso"] = int(round(iso_f))
+        fl = _to_float_or_none(eifd.get(37386))
+        if fl and fl > 0:
+            fields["focal_length"] = fl
+        fl35 = _to_float_or_none(eifd.get(41989))
+        if fl35 and fl35 > 0:
+            fields["focal_length_35mm"] = int(round(fl35))
+        dto = _clean_exif_str(eifd.get(36867))
+        if dto:
+            fields["datetime_original"] = dto[:19]
+        sub = _clean_exif_str(eifd.get(37521) or eifd.get(37520))
+        if sub:
+            fields["subsec_original"] = sub[:8]
+        lmake = _clean_exif_str(eifd.get(42035))
+        if lmake:
+            fields["lens_make"] = lmake
+        lmodel = _clean_exif_str(eifd.get(42036))
+        if lmodel:
+            fields["lens_model"] = lmodel
+    return fields
+
+
+def extract_photo_exif_fields(path: Path) -> Dict[str, Any]:
+    """Extract standard EXIF shooting parameters (exposure, aperture, ISO, lens, focal length)
+    without requiring external exiftool (handles TIFF-based RAW/DNG directly + JPEG via Pillow)."""
+    fields = _read_tiff_exif_ifd_raw(path)
+    if fields:
+        return fields
+    try:
+        with Image.open(path) as img:
+            ex = img.getexif()
+            if not ex:
+                return fields
+            ifd = ex.get_ifd(0x8769) or {}
+            exp = _to_float_or_none(ifd.get(33434))
+            if exp and exp > 0:
+                fields["exposure_time"] = exp
+            fn = _to_float_or_none(ifd.get(33437))
+            if fn and fn > 0:
+                fields["f_number"] = fn
+            iso_raw = ifd.get(34855) or ifd.get(34866)
+            if isinstance(iso_raw, (list, tuple)) and iso_raw:
+                iso_raw = iso_raw[0]
+            iso_f = _to_float_or_none(iso_raw)
+            if iso_f and iso_f > 0:
+                fields["iso"] = int(round(iso_f))
+            fl = _to_float_or_none(ifd.get(37386))
+            if fl and fl > 0:
+                fields["focal_length"] = fl
+            fl35 = _to_float_or_none(ifd.get(41989))
+            if fl35 and fl35 > 0:
+                fields["focal_length_35mm"] = int(round(fl35))
+            dto = _clean_exif_str(ifd.get(36867) or ex.get(306))
+            if dto:
+                fields["datetime_original"] = dto[:19]
+            sub = _clean_exif_str(ifd.get(37521) or ifd.get(37520))
+            if sub:
+                fields["subsec_original"] = sub[:8]
+            lmake = _clean_exif_str(ifd.get(42035))
+            if lmake:
+                fields["lens_make"] = lmake
+            lmodel = _clean_exif_str(ifd.get(42036))
+            if lmodel:
+                fields["lens_model"] = lmodel
+    except Exception:
+        pass
+    return fields
+
+
 def copy_metadata_exiftool(src: Path, dst: Path) -> bool:
-    """Copy 100% of EXIF/XMP/IPTC/MakerNotes from src to dst if ExifTool is installed."""
+    """Copy EXIF/XMP/IPTC/MakerNotes from src to dst if ExifTool is installed.
+
+    For Linear DNG destinations, explicitly protects structural DNG/TIFF pixel, CFA,
+    crop, orientation, and color calibration tags so the written DNG is never corrupted.
+    """
     exiftool = shutil.which("exiftool")
     if not exiftool:
         return False
     try:
-        res = subprocess.run(
-            [
+        if dst.suffix.lower() == ".dng":
+            cmd = [
+                exiftool,
+                "-overwrite_original",
+                "-TagsFromFile",
+                str(src),
+                "-EXIF:all",
+                "-XMP:all",
+                "-IPTC:all",
+                "-GPS:all",
+                "--ImageWidth",
+                "--ImageLength",
+                "--BitsPerSample",
+                "--Compression",
+                "--PhotometricInterpretation",
+                "--SamplesPerPixel",
+                "--RowsPerStrip",
+                "--StripOffsets",
+                "--StripByteCounts",
+                "--PlanarConfiguration",
+                "--Orientation",
+                "--CFARepeatPatternDim",
+                "--CFAPattern",
+                "--ActiveArea",
+                "--DefaultCropOrigin",
+                "--DefaultCropSize",
+                "--BlackLevel",
+                "--WhiteLevel",
+                "--ColorMatrix1",
+                "--ColorMatrix2",
+                "--AsShotNeutral",
+                "--CalibrationIlluminant1",
+                "--DNGVersion",
+                "--DNGBackwardVersion",
+                str(dst),
+            ]
+        else:
+            cmd = [
                 exiftool,
                 "-overwrite_original",
                 "-TagsFromFile",
@@ -593,7 +814,9 @@ def copy_metadata_exiftool(src: Path, dst: Path) -> bool:
                 "-all:all>all:all",
                 "-Orientation=1",
                 str(dst),
-            ],
+            ]
+        res = subprocess.run(
+            cmd,
             capture_output=True,
             text=True,
             timeout=15,

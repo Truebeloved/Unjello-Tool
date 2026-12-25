@@ -26,12 +26,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
-      - name: Build DaVinci Resolve OpenFX C++ Plugin
+      - name: Build & Verify DaVinci Resolve OpenFX C++ Plugin (v2.0)
+        shell: pwsh
         run: |
-          cmake -S plugins/ofx -B plugins/ofx/build
+          cmake -S plugins/ofx -B plugins/ofx/build -DCMAKE_BUILD_TYPE=Release
           cmake --build plugins/ofx/build --config Release
+          $ofx = (Get-ChildItem "plugins/ofx/build" -Recurse -Filter "UnJello.ofx" | Select-Object -First 1).FullName
+          $tst = (Get-ChildItem "plugins/ofx/build" -Recurse -Filter "test_ofx_host.exe" | Select-Object -First 1).FullName
+          & $tst $ofx
 
-      - name: Run full test suite (Hardware DB + Synthetic RS + Rotation + Lossless YUV)
+      - name: Run full test suite (Hardware DB + Synthetic RS + LibRaw DNG + Rotation + Lossless YUV)
         env:
           PYTHONPATH: src
           CI: "true"

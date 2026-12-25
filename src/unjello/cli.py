@@ -64,6 +64,13 @@ def _cmd_probe(target: Path) -> int:
         print(f"  传感器读出  : {pm.readout_ms:.1f} ms ({pm.readout_source})")
         print(f"  自动路由    : {pm.recommended_engine}")
         return 0
+    if mtype == "cinema_raw":
+        print(
+            f"[提示] {target.name} 属于封闭电影机 RAW 格式（BRAW/R3D），FFmpeg 无法直接解码或写出。\n"
+            f"  推荐方案: 将 `DaVinci_OFX_Plugin/UnJello.ofx.bundle` 安装至达芬奇 OpenFX 插件目录，\n"
+            f"  在 32-bit 浮点时间线上直接无中间文件修复（支持自动多帧光流与陀螺仪 CSV）。"
+        )
+        return 2
     print(f"不支持的文件类型: {target}")
     return 2
 
@@ -91,6 +98,14 @@ def _cmd_repair(args: argparse.Namespace) -> int:
             readout_override = ms_c
             print(f"[机身覆盖] 匹配 {src_c} -> readout={ms_c:.1f} ms")
 
+    if mtype == "cinema_raw":
+        print(
+            f"错误: {src.name} 属于封闭电影机 RAW 格式（BRAW/R3D），独立命令行工具无法直接解码或写回原格式。\n"
+            f"请使用达芬奇 OpenFX 插件（DaVinci_OFX_Plugin/UnJello.ofx.bundle）在 32-bit 浮点时间线上直接修复。",
+            file=sys.stderr,
+        )
+        return 2
+
     if mtype == "video":
         signs_tuple = (1.0, 1.0, 1.0)
         if args.gyro_signs:
@@ -114,6 +129,7 @@ def _cmd_repair(args: argparse.Namespace) -> int:
             lens_k1=args.lens_k1,
             lens_k2=args.lens_k2,
             output_master_codec=args.codec,
+            export_ofx_track_path=Path(args.export_ofx_track) if args.export_ofx_track else None,
         )
 
         def v_prog(cur: int, tot: int, msg: str) -> None:
@@ -146,13 +162,18 @@ def _cmd_repair(args: argparse.Namespace) -> int:
             kernel=args.kernel,
             output_format_policy=args.photo_format,
             burst_neighbor_path=Path(args.burst_neighbor) if args.burst_neighbor else None,
+            burst_delta_t_sec=args.burst_dt,
         )
         res_p = repair_photo(src, output_path=out, options=opts_p)
         print(f"[完成] 输出文件: {res_p.output_path}")
         print(f"  求解算法  : {res_p.method_used} ({res_p.notes})")
         print(f"  重采样后端: {res_p.resampler_backend}")
         print(f"  画幅变化  : {res_p.original_size[0]}x{res_p.original_size[1]} -> {res_p.output_size[0]}x{res_p.output_size[1]}")
-        print(f"  元数据保真: {'已保留' if res_p.metadata_preserved else '基础保留'}")
+        if res_p.color_calibration_source:
+            print(f"  色彩标定  : {res_p.color_calibration_source}")
+        print(f"  元数据状态: {res_p.metadata_status or ('已保留' if res_p.metadata_preserved else '部分保留')}")
+        for mw in res_p.metadata_warnings:
+            print(f"  [注意] {mw}")
         return 0
 
     print(f"不支持的文件类型: {src}", file=sys.stderr)
@@ -209,6 +230,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_rep.add_argument("--lens-k1", type=float, default=0.0, help="镜头径向畸变系数 k1 (鱼眼/超广角)")
     p_rep.add_argument("--lens-k2", type=float, default=0.0, help="镜头径向畸变系数 k2")
     p_rep.add_argument("--burst-neighbor", default=None, help="指定相邻连拍参考照片路径")
+    p_rep.add_argument("--burst-dt", type=float, default=0.1, help="连拍帧间隔时间 (秒，当 EXIF 亚秒相同或缺失时使用)")
+    p_rep.add_argument("--export-ofx-track", default=None, help="额外导出逐帧运动轨迹 CSV，供达芬奇 OFX 插件直接加载")
     p_rep.add_argument("--crop-mode", choices=("strict", "percentile98"), default="strict", help="裁切策略: strict=全片100%%无越界(默认), percentile98=少裁但极少数峰值帧边缘钳位")
     p_rep.add_argument("--no-crop", action="store_true", help="禁用自动安全裁切")
     p_rep.add_argument("--keep-aspect", action="store_true", help="裁切时保持原始画幅比例")

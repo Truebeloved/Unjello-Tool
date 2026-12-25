@@ -97,6 +97,7 @@ class VideoRepairOptions:
     crf: int = 16
     temporal_smooth: bool = True
     chroma_noise_safe: bool = True
+    export_ofx_track_path: Optional[Path] = None
 
 
 @dataclass
@@ -737,6 +738,7 @@ def repair_video(
             y1=crop_box.y1 // sub_y,
         )
 
+    dec_range_flags = ["-color_range", meta.color_range] if meta.color_range in ("tv", "pc") else []
     dec_cmd = [
         ffmpeg_exe,
         "-hide_banner",
@@ -749,6 +751,7 @@ def repair_video(
         "rawvideo",
         "-pix_fmt",
         pipe_pix,
+        *dec_range_flags,
         "pipe:1",
     ]
 
@@ -763,6 +766,19 @@ def repair_video(
         if output_path.suffix.lower() in (".mp4", ".mov", ".m4v")
         else []
     )
+    # MP4 container cannot mux raw PCM (e.g. Nikon/Sony MOV `pcm_s16le`) with `-c:a copy` -> use lossless ALAC!
+    if (
+        meta.has_audio
+        and output_path.suffix.lower() in (".mp4", ".m4v")
+        and meta.audio_codec.startswith("pcm_")
+    ):
+        audio_args = ["-c:a", "alac"]
+        enc_warnings.append(
+            f"原片音频为未压缩 {meta.audio_codec}，MP4 容器不支持直拷 PCM，已自动无损转封为 ALAC 音频（输出 .mov/.mkv 可原样直拷）。"
+        )
+    else:
+        audio_args = ["-c:a", "copy"]
+
     enc_cmd = [
         ffmpeg_exe,
         "-y",
@@ -791,8 +807,7 @@ def repair_video(
         "1",
         "-map_chapters",
         "1",
-        "-c:a",
-        "copy",
+        *audio_args,
         *enc_args,
         *color_flags,
         *container_flags,
@@ -817,6 +832,7 @@ def repair_video(
     total_frames = len(precomputed_warps) if precomputed_warps is not None else max(1, meta.frame_count)
     chroma_kernel = "mitchell" if opts.chroma_noise_safe else opts.kernel
     cached_sigma: Optional[float] = None
+    ofx_track_rows: List[Tuple[int, float, float, float]] = []
 
     try:
         with ResamplerEngine(backend=opts.backend, kernel=opts.kernel) as resampler:
@@ -840,6 +856,17 @@ def repair_video(
                 else:
                     assert precomputed_warps is not None
                     warp_y = precomputed_warps[min(frame_idx, len(precomputed_warps) - 1)]
+
+                if opts.export_ofx_track_path is not None:
+                    if warp_y.compact_dx is not None:
+                        row_dx = np.median(warp_y.compact_dx, axis=1)
+                    else:
+                        row_dx = np.median(warp_y.map_x - np.arange(yw, dtype=np.float32)[None, :], axis=1)
+                    yn_tr = np.linspace(-0.5, 0.5, len(row_dx), dtype=np.float64)
+                    # Fit dx(yn) = c0 + skew_px * yn + quad_px * (yn^2 - 1/12)
+                    A_tr = np.stack([np.ones_like(yn_tr), yn_tr, yn_tr ** 2 - (1.0 / 12.0)], axis=1)
+                    coeffs, _, _, _ = np.linalg.lstsq(A_tr, row_dx.astype(np.float64), rcond=None)
+                    ofx_track_rows.append((frame_idx, frame_idx / max(1.0, meta.fps), float(coeffs[1]), float(coeffs[2])))
 
                 warp_uv = _scale_warp_for_chroma(warp_y, cw_src, ch_src, sub_x, sub_y)
                 max_shift = max(max_shift, warp_y.max_displacement_px())
@@ -897,6 +924,15 @@ def repair_video(
         if ret != 0 and not cancelled:
             err_msg = "".join(enc_err).strip() or "".join(dec_err).strip()
             raise RuntimeError(f"FFmpeg 封装编码失败 (code {ret}): {err_msg}")
+
+    if opts.export_ofx_track_path is not None and ofx_track_rows:
+        tr_path = Path(opts.export_ofx_track_path)
+        tr_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(tr_path, "w", encoding="utf-8", newline="\n") as tf:
+            tf.write("# UnJello OFX Motion Track v1\n")
+            tf.write("frame,time_sec,skew_px,quad_px\n")
+            for f_i, t_s, sk_p, q_p in ofx_track_rows:
+                tf.write(f"{f_i},{t_s:.6f},{sk_p:.4f},{q_p:.4f}\n")
 
     return VideoRepairResult(
         input_path=input_path,

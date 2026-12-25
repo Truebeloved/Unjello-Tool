@@ -45,7 +45,8 @@ UnJello 当前版本的真实架构分为四层，不掩饰任何实现权衡：
 | **8/10/12-bit Log 视频** | 原生平面 YUV（不转 RGB、不套 LUT；`-noautorotate` + 保留 Display Matrix 旋转） | `libx265 / libx264 CRF 16`（有损） | `--codec ffv1_lossless` (8/10/12-bit MKV) 或 `h265_lossless` (MP4) | 仅编码环节数学无损，重采样必然改像素；保留主视频、音频直拷、章节与旋转角；不保留字幕/时间码轨/VFR/HDR10+动态元数据 |
 | **JPG 照片** | 原生 RGB | 原后缀 JPG (`quality=97`, 有损重压) | `--photo-format tiff` 或 `png` | 如介意二次 JPEG 压缩，请选 TIFF/PNG 输出 |
 | **PNG / TIFF 照片** | 原生 8/16-bit | 原后缀无损编码 | 原生即无损存储 | 仅几何重映射改像素，存储编码无压缩损失 |
-| **厂商私有 RAW** | LibRaw (`rawpy`) 解码为 16-bit 线性 RGB | **Linear DNG 1.4** | 未压缩 16-bit LinearRaw | 厂商私有 RAW 格式封闭加密，且 Bayer 马赛克不可直接做非整数果冻拉伸，故按行业常规（同 Adobe/DxO）输出去马赛克后的线性 DNG，而非原厂 Bayer 码流 |
+| **厂商私有 RAW 照片** | LibRaw (`rawpy`) 解码为 16-bit 线性相机 RGB | **Linear DNG 1.4** | 未压缩 16-bit LinearRaw | 自动提取机身真实 `ColorMatrix1`（文件矩阵优先，其次 `rgb_xyz_matrix`，缺失时回退 ProPhoto D50）与 `AsShotNeutral`，内置写入 `ExifIFD`（快门/光圈/ISO/焦距/镜头）；缺 `exiftool` 时如实标记 `metadata_preserved=False` |
+| **BRAW / R3D 电影机 RAW** | 达芬奇宿主 32-bit 浮点时间线 | **C++17 OpenFX v2.0 插件** | 无中间导出文件 | 独立 CLI/GUI 不直接解码封闭电影机 RAW；通过静态链接的 `UnJello.ofx.bundle`（支持 Mode 0 自动多帧光流、Mode 1 3D 陀螺仪 SO(3)/轨迹 CSV、Mode 2 手动精调）在达芬奇时间线上直接修复 |
 
 ---
 

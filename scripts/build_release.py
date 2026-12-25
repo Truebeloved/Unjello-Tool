@@ -130,6 +130,8 @@ def build_portable_release() -> Path:
         "glcontext",
         "--collect-data",
         "glcontext",
+        "--collect-all",
+        "rawpy",
     ]
     for mod in EXCLUDED_MODULES:
         cmd.extend(["--exclude-module", mod])
